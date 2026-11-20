@@ -1235,3 +1235,21 @@ def mostrar_directivo():
 
 mostrar_login()
 ventana.mainloop()
+
+#CREATE TABLE justificante(
+#id INT PRIMARY KEY NOT NULL,
+#nombre_alumno VARCHAR (45),
+#grupo int,
+#fecha VARCHAR (20),
+#motivo VARCHAR (75),
+#);
+
+#CREATE TABLE director(
+#id INT PRIMARY KEY NOT NULL,
+#carta_compromiso VARCHAR (45),
+#listas int,
+#agregar_alumno VARCHAR (40),
+#agregar_docente VARCHAR (75),
+#tutores VARCHAR (40),
+#);
+
