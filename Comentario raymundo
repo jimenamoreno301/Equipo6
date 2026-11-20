@@ -1,0 +1,46 @@
+# Raymundo edito - CRUD DOCENTE PIXEL
+# Agregado por Raymundo - 20 de noviembre 2026
+
+import mysql.connector
+
+# CONEXION A LA BASE DE DATOS
+def conectar():
+    return mysql.connector.connect(
+        host="localhost",
+        user="root",
+        password="",  # Aqui pon tu contraseña de MySQL, si no tienes dejalo vacio
+        database="pixel_docente"
+    )
+
+# 1. AGREGAR DOCENTE - CREATE
+def agregar_docente():
+    # Raymundo edito - esta es la funcion principal para agregar docente
+    print("\n--- AGREGAR DOCENTE ---")
+    nombre = input("Nombre: ")
+    email = input("Email: ")
+    password = input("Contrasena: ")
+    materia = input("Materia: ")
+    telefono = input("Telefono: ")
+
+    conn = conectar()
+    cursor = conn.cursor()
+    try:
+        sql = "INSERT INTO docente (nombre, email, password, materia, telefono) VALUES (%s, %s, %s, %s, %s)"
+        cursor.execute(sql, (nombre, email, password, materia, telefono))
+        conn.commit()
+        print("Docente agregado con exito")
+    except:
+        print("Error: Ese email ya existe")
+    conn.close()
+
+# 1.1 AGREGAR DOCENTE RAPIDO - AGREGADO POR RAYMUNDO
+def agregar_docente_raymundo():
+    # Raymundo edito - version rapida solo pide nombre y materia
+    print("\n--- AGREGAR DOCENTE RAPIDO - RAYMUNDO ---")
+    nombre = input("Nombre: ")
+    materia = input("Materia: ")
+    email = nombre.lower().replace(" ", ".") + "@pixel.com"
+    password = "1234"
+    telefono = "5550000000"
+
+    conn = conectar()
