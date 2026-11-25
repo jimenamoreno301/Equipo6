@@ -1,3 +1,5 @@
+#No esta el script completo para crear la base de datos, solo el de las tablas. 
+
 import tkinter as tk
 from tkinter import ttk, messagebox
 from datetime import datetime
