@@ -1708,7 +1708,7 @@ def mostrar_directivo():
         boton(
             botones, "JUSTIFICANTES", mostrar_justificante
         ).pack(side="left", padx=5)
-#HAMLET
+#HAMLET SOLANO HERNANDEZ
         boton(
             botones, "CARTAS COMPROMISO", mostrar_carta_compromiso
         ).pack(side="left", padx=5)
