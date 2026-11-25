@@ -1745,3 +1745,31 @@ ventana.mainloop()
 #tutores VARCHAR (40),
 #);
 
+#-- Tabla 1: alumno
+#CREATE TABLE IF NOT EXISTS alumno (
+    #id_alumno INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    #nombre_completo VARCHAR(150) NOT NULL UNIQUE,
+    #grado_grupo ENUM('1° A', '2° A', '3° A', '4° A', '5° A', '6° A') NOT NULL,
+    #estado_asistencia ENUM('Asistio', 'Falto', 'Retardo') NOT NULL DEFAULT 'Asistio',
+    #incidencia TINYINT(1) NOT NULL DEFAULT 0,
+    #fecha_registro DATE NOT NULL DEFAULT (CURRENT_DATE),
+    #PRIMARY KEY (id_alumno)
+#) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+#-- Tabla 2: compromiso
+#CREATE TABLE IF NOT EXISTS compromiso (
+ #   id_compromiso INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  #  id_alumno INT UNSIGNED NOT NULL,
+   # grado_grupo VARCHAR(10) NOT NULL,
+    #fecha VARCHAR(20) NOT NULL,
+    #estatus ENUM('Pendiente', 'En seguimiento', 'Cumplido', 'Incumplido') NOT NULL DEFAULT 'Pendiente',
+    #compromiso_acordado TEXT NOT NULL,
+    #PRIMARY KEY (id_compromiso),
+    #KEY idx_compromiso_alumno (id_alumno),
+    #KEY idx_compromiso_estatus (estatus),
+    #CONSTRAINT fk_compromiso_alumno
+     #   FOREIGN KEY (id_alumno) REFERENCES alumno(id_alumno)
+      #  ON UPDATE CASCADE
+       # ON DELETE CASCADE
+#) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+#COLLATE=utf8mb4_unicode_ci
