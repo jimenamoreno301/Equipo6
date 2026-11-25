@@ -1773,3 +1773,11 @@ ventana.mainloop()
        # ON DELETE CASCADE
 #) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
 #COLLATE=utf8mb4_unicode_ci
+
+#CREATE TABLE INICIO (
+     #contraseña varchar (20),
+     #usuario varchar (20);)
+
+#CREATE TABLE DOCENTE 
+    #contraseña varchar (20),
+    #usuario varchar (20):)
