@@ -1708,7 +1708,7 @@ def mostrar_directivo():
         boton(
             botones, "JUSTIFICANTES", mostrar_justificante
         ).pack(side="left", padx=5)
-
+#HAMLET
         boton(
             botones, "CARTAS COMPROMISO", mostrar_carta_compromiso
         ).pack(side="left", padx=5)
@@ -1781,3 +1781,11 @@ ventana.mainloop()
 #CREATE TABLE DOCENTE 
     #contraseña varchar (20),
     #usuario varchar (20);)
+
+#CREATE TABLE INICIO (
+     #contraseña varchar (20),
+     #usuario varchar (20);)
+
+#CREATE TABLE DOCENTE 
+    #contraseña varchar (20),
+    #usuario varchar (20);)    
