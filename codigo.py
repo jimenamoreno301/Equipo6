@@ -1780,4 +1780,4 @@ ventana.mainloop()
 
 #CREATE TABLE DOCENTE 
     #contraseña varchar (20),
-    #usuario varchar (20):)
+    #usuario varchar (20);)
