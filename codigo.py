@@ -1,9 +1,22 @@
 #No esta el script completo para crear la base de datos, solo el de las tablas. 
 
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk, messagebox, filedialog
 from datetime import datetime
+from io import BytesIO
+import os
+import sys
+import subprocess
+import json
+import csv
 
+import mysql.connector
+from reportlab.pdfgen import canvas
+from pypdf import PdfReader, PdfWriter
+
+# ============================================================
+# SISTEMA DE GESTIÓN ESCOLAR - PRIMARIA NEZAHUALCÓYOTL
+# ============================================================
 
 NEGRO_FONDO = "#121212"
 NEGRO_PANEL = "#1E1E1E"
@@ -14,8 +27,121 @@ VINO_HOVER = "#A00028"
 VINO_OSCURO = "#500014"
 BORDE_COLOR = "#2D2D2D"
 
+# CONEXION MYSQL + CARGA MASIVA
+DB_CONFIG = {
+    "host": "localhost",
+    "user": "root",
+    "password": "",
+    "database": "primaria_ Nezahualcóyotl"
+}
 
-# Credenciales de acceso y asignación directa de grupo para cada docente (y el director)
+def conectar():
+    return mysql.connector.connect(**DB_CONFIG)
+
+def carga_masiva_alumnos(lista_alumnos):
+    # lista = [(nombre, grupo), ...] -> mete todo de una y actualiza si ya existe
+    if not lista_alumnos:
+        return
+    con = conectar()
+    cur = con.cursor()
+    cur.executemany("""
+        INSERT INTO alumnos (nombre, grupo)
+        VALUES (%s, %s)
+        ON DUPLICATE KEY UPDATE grupo = VALUES(grupo)
+    """, lista_alumnos)
+    con.commit()
+    cur.close()
+    con.close()
+
+def carga_masiva_docentes(lista_docentes):
+    if not lista_docentes:
+        return
+    con = conectar()
+    cur = con.cursor()
+    cur.executemany("""
+        INSERT INTO docentes (usuario, password, grupo)
+        VALUES (%s, %s, %s)
+        ON DUPLICATE KEY UPDATE password = VALUES(password), grupo = VALUES(grupo)
+    """, lista_docentes)
+    con.commit()
+    cur.close()
+    con.close()
+
+def carga_masiva_reportes(lista_reportes):
+    if not lista_reportes:
+        return
+    con = conectar()
+    cur = con.cursor()
+    cur.executemany("""
+        INSERT INTO reportes (alumno, grado, docente, fecha, tipo, riesgo, descripcion, accion)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+    """, lista_reportes)
+    con.commit()
+    cur.close()
+    con.close()
+
+def cargar_datos_iniciales_masivo():
+    # Al abrir, mete TODOS tus alumnos y docentes de una y los actualiza
+    try:
+        alumnos_inicial = [(nombre, "1° A") for nombre in ALUMNOS]
+        carga_masiva_alumnos(alumnos_inicial)
+        docentes_inicial = [(u, d["password"], d["grupo"] if d["grupo"] else "") for u, d in CREDENCIALES.items()]
+        carga_masiva_docentes(docentes_inicial)
+    except Exception as e:
+        print("No se pudo hacer carga inicial:", e)
+
+def importar_csv_masivo():
+    # Carga masiva desde CSV / Excel con columnas: nombre,grupo
+    archivo = filedialog.askopenfilename(filetypes=[("CSV / Excel", "*.csv *.xlsx")])
+    if not archivo:
+        return
+    datos = []
+    try:
+        if archivo.endswith(".csv"):
+            with open(archivo, encoding="utf-8-sig") as f:
+                lector = csv.DictReader(f)
+                for fila in lector:
+                    fila_low = {str(k).lower().strip(): v for k, v in fila.items() if k}
+                    nombre = str(fila_low.get("nombre", "")).strip()
+                    grupo = str(fila_low.get("grupo", "1° A")).strip()
+                    if nombre:
+                        datos.append((nombre, grupo))
+        else:
+            import pandas as pd
+            df = pd.read_excel(archivo)
+            df.columns = [str(c).lower().strip() for c in df.columns]
+            for _, fila in df.iterrows():
+                nombre = str(fila.get("nombre", "")).strip()
+                grupo = str(fila.get("grupo", "1° A")).strip()
+                if nombre and nombre != "nan":
+                    datos.append((nombre, grupo))
+    except Exception as e:
+        messagebox.showerror("Error", f"No se pudo leer el archivo:\n{e}")
+        return
+
+    if not datos:
+        messagebox.showwarning("Vacío", "No se encontraron alumnos. Revisa que tenga columnas: nombre,grupo")
+        return
+
+    try:
+        for i in range(0, len(datos), 1000):
+            lote = datos[i:i+1000]
+            carga_masiva_alumnos(lote)
+            for nombre, grupo in lote:
+                if nombre not in ALUMNOS:
+                    ALUMNOS.append(nombre)
+                for g in GRADOS:
+                    ESTADOS[g][nombre] = "Asistio"
+                    INCIDENCIAS[g][nombre] = None
+        messagebox.showinfo("Carga masiva lista", f"Se cargaron / actualizaron {len(datos)} alumnos de golpe en MySQL.")
+        mostrar_gestion_directivo()
+    except Exception as e:
+        messagebox.showerror("Error MySQL", f"No se pudo cargar:\n{e}")
+
+# ============================================================
+# FIN CARGA MASIVA
+# ============================================================
+
 CREDENCIALES = {
     "docente1": {"password": "clave123", "grupo": "1° A"},
     "docente2": {"password": "clave456", "grupo": "2° A"},
@@ -26,9 +152,7 @@ CREDENCIALES = {
     "director": {"password": "admin2026", "grupo": None},
 }
 
-# Variable global para guardar la sesión del usuario actual
 usuario_activo = {"user": None, "grupo": None, "rol": None}
-
 
 ALUMNOS = [
     "Ana Lopez Martinez", "Luis Garcia Torres",
@@ -48,29 +172,50 @@ ALUMNOS = [
     "Daniel Espinosa Lara", "Luciana Benitez Tapia"
 ]
 
-GRADOS = [
-    "1° A", "2° A", "3° A", "4° A", "5° A", "6° A"
-]
+GRADOS = ["1° A", "2° A", "3° A", "4° A", "5° A", "6° A"]
+TIPOS_INCIDENCIA = ["Inasistencia", "Retardo", "No entrega tareas", "Conducta", "Otro"]
 
-TIPOS_INCIDENCIA = [
-    "Inasistencia", "Retardo", "No entrega tareas", "Conducta", "Otro"
-]
-
-ESTADOS = {
-    grado: {alumno: "Asistio" for alumno in ALUMNOS}
-    for grado in GRADOS
-}
-
-# Guarda None si no hay incidencia marcada, o el tipo de incidencia (str) si está marcada
-INCIDENCIAS = {
-    grado: {alumno: None for alumno in ALUMNOS}
-    for grado in GRADOS
-}
-
+ESTADOS = {g: {a: "Asistio" for a in ALUMNOS} for g in GRADOS}
+INCIDENCIAS = {g: {a: None for a in ALUMNOS} for g in GRADOS}
 REPORTES = []
 JUSTIFICANTES = []
-CARTAS_COMPROMISO = []
 
+# ============================================================
+# HISTORIAL PERMANENTE DE CARTAS COMPROMISO
+# ============================================================
+
+ARCHIVO_HISTORIAL_CARTAS = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "historial_cartas.json"
+)
+
+def cargar_historial_cartas():
+    """Carga las cartas guardadas anteriormente."""
+    if os.path.exists(ARCHIVO_HISTORIAL_CARTAS):
+        try:
+            with open(ARCHIVO_HISTORIAL_CARTAS, "r", encoding="utf-8") as archivo:
+                datos = json.load(archivo)
+                return datos if isinstance(datos, list) else []
+        except (json.JSONDecodeError, OSError):
+            return []
+    return []
+
+CARTAS_COMPROMISO = cargar_historial_cartas()
+
+def guardar_historial_cartas():
+    """Guarda el historial de cartas en un archivo JSON."""
+    with open(ARCHIVO_HISTORIAL_CARTAS, "w", encoding="utf-8") as archivo:
+        json.dump(
+            CARTAS_COMPROMISO,
+            archivo,
+            ensure_ascii=False,
+            indent=4
+        )
+
+# Carga masiva inicial al arrancar
+cargar_datos_iniciales_masivo()
+
+# ---------------------- VENTANA PRINCIPAL ----------------------
 
 ventana = tk.Tk()
 ventana.title("Sistema de Gestión Escolar - Primaria Nezahualcóyotl")
@@ -80,25 +225,41 @@ ventana.minsize(800, 500)
 try:
     ventana.state("zoomed")
 except tk.TclError:
-    ventana.attributes("-zoomed", True)
+    pass
 
 ventana.configure(bg=NEGRO_FONDO)
 
-
 style = ttk.Style()
 style.theme_use("clam")
+
 style.configure(
     "TCombobox",
     fieldbackground=NEGRO_PANEL,
     background=VINO_PRIMARIO,
-    foreground=TEXTO_BLANCO,
-    selectbackground=VINO_PRIMARIO
+    foreground=TEXTO_BLANCO
 )
+
 style.map(
     "TCombobox",
     fieldbackground=[("readonly", NEGRO_PANEL)],
     foreground=[("readonly", TEXTO_BLANCO)]
 )
+
+style.configure(
+    "Treeview",
+    background=NEGRO_PANEL,
+    foreground=TEXTO_BLANCO,
+    fieldbackground=NEGRO_PANEL,
+    rowheight=25
+)
+
+style.configure(
+    "Treeview.Heading",
+    background=VINO_OSCURO,
+    foreground=TEXTO_BLANCO
+)
+
+style.map("Treeview", background=[("selected", VINO_PRIMARIO)])
 
 header = tk.Frame(ventana, bg=VINO_OSCURO, height=70)
 header.pack(fill="x")
@@ -112,31 +273,33 @@ tk.Label(
     font=("Segoe UI", 15, "bold")
 ).pack(side="left", padx=25)
 
+contenido = tk.Frame(ventana, bg=NEGRO_FONDO)
+contenido.pack(fill="both", expand=True)
+
+def cerrar_sesion():
+    usuario_activo.update({"user": None, "grupo": None, "rol": None})
+    mostrar_login()
+
 btn_salir = tk.Button(
     header,
     text="Cerrar sesión",
+    command=cerrar_sesion,
     bg=VINO_OSCURO,
     fg=TEXTO_BLANCO,
     activebackground=VINO_PRIMARIO,
     activeforeground=TEXTO_BLANCO,
     font=("Segoe UI", 10, "bold"),
     bd=0,
-    cursor="hand2",
-    command=lambda: mostrar_login()
+    cursor="hand2"
 )
-btn_salir.pack(side="right", padx=25)
 
 tk.Frame(ventana, bg=VINO_PRIMARIO, height=3).pack(fill="x")
 
-contenido = tk.Frame(ventana, bg=NEGRO_FONDO)
-contenido.pack(fill="both", expand=True)
+# ---------------------- UTILIDADES ----------------------
 
-
-# --- UTILIDADES DE INTERFAZ ---
 def limpiar_contenido():
     for widget in contenido.winfo_children():
         widget.destroy()
-
 
 def titulo(texto, subtitulo=""):
     tk.Label(
@@ -156,134 +319,171 @@ def titulo(texto, subtitulo=""):
             font=("Segoe UI", 10)
         ).pack(anchor="w", padx=27, pady=(0, 10))
 
-
 def boton(parent, texto, comando, principal=False):
     return tk.Button(
         parent,
         text=texto,
         command=comando,
         bg=VINO_PRIMARIO if principal else NEGRO_PANEL,
-        fg=TEXTO_BLANCO if principal else TEXTO_BLANCO,
+        fg=TEXTO_BLANCO,
         activebackground=VINO_HOVER if principal else BORDE_COLOR,
         activeforeground=TEXTO_BLANCO,
-        font=("Segoe UI", 10, "bold"),
+        font=("Segoe UI", 9, "bold"),
         bd=0,
         relief="flat",
         cursor="hand2",
-        padx=16,
-        pady=8
+        padx=12,
+        pady=7
     )
 
-
-def tarjeta(parent, texto, numero, detalle=""):
-    card = tk.Frame(
-        parent, bg=NEGRO_PANEL,
-        highlightbackground=BORDE_COLOR,
-        highlightthickness=1,
-        padx=14, pady=12
-    )
-    card.pack(side="left", expand=True, fill="both", padx=5)
-
+def campo(parent, texto, variable, fila, opciones=None, readonly=False):
     tk.Label(
-        card, text=texto, bg=NEGRO_PANEL, fg=TEXTO_GRIS,
-        font=("Segoe UI", 9, "bold")
-    ).pack(anchor="w")
+        parent,
+        text=texto + ":",
+        bg=NEGRO_PANEL,
+        fg=TEXTO_BLANCO,
+        font=("Segoe UI", 10, "bold")
+    ).grid(row=fila, column=0, sticky="w", padx=5, pady=5)
 
-    numero_label = tk.Label(
-        card, text=str(numero), bg=NEGRO_PANEL, fg="#E57373",
-        font=("Segoe UI", 22, "bold")
-    )
-    numero_label.pack(anchor="w", pady=2)
+    if opciones is not None:
+        widget = ttk.Combobox(
+            parent,
+            textvariable=variable,
+            values=opciones,
+            state="readonly" if readonly else "normal"
+        )
+    else:
+        widget = tk.Entry(
+            parent,
+            textvariable=variable,
+            bg=NEGRO_FONDO,
+            fg=TEXTO_BLANCO,
+            insertbackground=TEXTO_BLANCO,
+            relief="flat"
+        )
 
-    tk.Label(
-        card, text=detalle, bg=NEGRO_PANEL, fg=TEXTO_GRIS,
-        font=("Segoe UI", 8)
-    ).pack(anchor="w")
-
-    return numero_label
-
+    widget.grid(row=fila, column=1, sticky="ew", padx=10, pady=5, ipady=4)
+    return widget
 
 def resumen_grado(grado):
     estados = ESTADOS[grado]
     presentes = sum(v == "Asistio" for v in estados.values())
     faltas = sum(v == "Falto" for v in estados.values())
     retardos = sum(v == "Retardo" for v in estados.values())
-    incidencias_marcadas = sum(
-        1 for val in INCIDENCIAS[grado].values() if bool(val)
+    marcadas = sum(bool(v) for v in INCIDENCIAS[grado].values())
+
+    reportadas = sum(
+        1 for r in REPORTES
+        if r.get("Grado") == grado and r.get("Tipo") != "Retardo"
     )
-    incidencias_reportes = sum(
-        1 for rep in REPORTES
-        if rep.get("Grado") == grado and rep.get("Tipo") != "Retardo"
+
+    return presentes, faltas, retardos, marcadas + reportadas
+
+def tarjeta(parent, etiqueta, numero, detalle=""):
+    caja = tk.Frame(
+        parent,
+        bg=NEGRO_PANEL,
+        highlightbackground=BORDE_COLOR,
+        highlightthickness=1,
+        padx=12,
+        pady=9
     )
-    incidencias = incidencias_marcadas + incidencias_reportes
-    return presentes, faltas, retardos, incidencias
+    caja.pack(side="left", expand=True, fill="both", padx=4)
 
+    tk.Label(
+        caja,
+        text=etiqueta,
+        bg=NEGRO_PANEL,
+        fg=TEXTO_GRIS,
+        font=("Segoe UI", 9, "bold")
+    ).pack(anchor="w")
 
-def destino_anterior_resumen():
-    if usuario_activo["rol"] == "Director":
-        return mostrar_directivo
-    return mostrar_menu_docente
+    tk.Label(
+        caja,
+        text=str(numero),
+        bg=NEGRO_PANEL,
+        fg="#E57373",
+        font=("Segoe UI", 21, "bold")
+    ).pack(anchor="w")
 
+    tk.Label(
+        caja,
+        text=detalle,
+        bg=NEGRO_PANEL,
+        fg=TEXTO_GRIS,
+        font=("Segoe UI", 8)
+    ).pack(anchor="w")
 
-# --- LOGIN ---
+# ---------------------- LOGIN ----------------------
+
 def mostrar_login():
     limpiar_contenido()
     btn_salir.pack_forget()
 
     caja = tk.Frame(
-        contenido, bg=NEGRO_PANEL,
+        contenido,
+        bg=NEGRO_PANEL,
         highlightbackground=BORDE_COLOR,
         highlightthickness=1,
-        padx=35, pady=30
+        padx=35,
+        pady=30
     )
     caja.place(relx=0.5, rely=0.5, anchor="center", width=400)
 
     tk.Label(
-        caja, text="INICIAR SESIÓN",
-        bg=NEGRO_PANEL, fg=TEXTO_BLANCO,
+        caja,
+        text="INICIAR SESIÓN",
+        bg=NEGRO_PANEL,
+        fg=TEXTO_BLANCO,
         font=("Segoe UI", 18, "bold")
     ).pack(pady=(0, 20))
 
     tk.Label(
-        caja, text="Usuario",
-        bg=NEGRO_PANEL, fg=TEXTO_GRIS
-    ).pack(anchor="w", pady=(5, 0))
+        caja,
+        text="Usuario",
+        bg=NEGRO_PANEL,
+        fg=TEXTO_GRIS
+    ).pack(anchor="w")
 
     usuario = tk.Entry(
-        caja, font=("Segoe UI", 11), bg=NEGRO_FONDO,
-        fg=TEXTO_BLANCO, insertbackground=TEXTO_BLANCO, relief="flat"
+        caja,
+        font=("Segoe UI", 11),
+        bg=NEGRO_FONDO,
+        fg=TEXTO_BLANCO,
+        insertbackground=TEXTO_BLANCO,
+        relief="flat"
     )
     usuario.pack(fill="x", pady=6, ipady=7)
 
     tk.Label(
-        caja, text="Contraseña",
-        bg=NEGRO_PANEL, fg=TEXTO_GRIS
-    ).pack(anchor="w", pady=(8, 0))
+        caja,
+        text="Contraseña",
+        bg=NEGRO_PANEL,
+        fg=TEXTO_GRIS
+    ).pack(anchor="w")
 
     contrasena = tk.Entry(
-        caja, font=("Segoe UI", 11), show="*", bg=NEGRO_FONDO,
-        fg=TEXTO_BLANCO, insertbackground=TEXTO_BLANCO, relief="flat"
+        caja,
+        font=("Segoe UI", 11),
+        show="*",
+        bg=NEGRO_FONDO,
+        fg=TEXTO_BLANCO,
+        insertbackground=TEXTO_BLANCO,
+        relief="flat"
     )
     contrasena.pack(fill="x", pady=6, ipady=7)
 
     tk.Label(
         caja,
-        text="Usa 'docente1' a 'docente6' (grupos 1° a 6°) o 'director'.",
-        bg=NEGRO_PANEL, fg=TEXTO_GRIS,
-        font=("Segoe UI", 8),
-        wraplength=330
+        text="Usuarios: docente1 a docente6 o director.",
+        bg=NEGRO_PANEL,
+        fg=TEXTO_GRIS,
+        font=("Segoe UI", 8)
     ).pack(anchor="w", pady=8)
 
     def entrar():
         user = usuario.get().strip()
         pwd = contrasena.get()
-
-        if not user or not pwd:
-            messagebox.showwarning(
-                "Datos incompletos",
-                "Escribe tu usuario y contraseña."
-            )
-            return
 
         if user in CREDENCIALES and CREDENCIALES[user]["password"] == pwd:
             usuario_activo["user"] = user
@@ -291,7 +491,8 @@ def mostrar_login():
             usuario_activo["rol"] = "Director" if user == "director" else "Docente"
 
             btn_salir.pack(side="right", padx=25)
-            if user == "director":
+
+            if usuario_activo["rol"] == "Director":
                 mostrar_directivo()
             else:
                 mostrar_menu_docente()
@@ -305,116 +506,108 @@ def mostrar_login():
     contrasena.bind("<Return>", lambda e: entrar())
     usuario.focus_set()
 
+# ---------------------- MENÚ DOCENTE ----------------------
 
-# --- MENÚ DOCENTE ---
 def mostrar_menu_docente():
     limpiar_contenido()
+
     titulo(
-        f"Bienvenido, Docente ({usuario_activo['user'].upper()} - Grupo asignado: {usuario_activo['grupo']})",
+        f"Bienvenido, Docente ({usuario_activo['user'].upper()} - "
+        f"Grupo asignado: {usuario_activo['grupo']})",
         "Selecciona el módulo que deseas utilizar."
     )
-
-    contenedor_scroll = tk.Frame(contenido, bg=NEGRO_FONDO)
-    contenedor_scroll.pack(fill="both", expand=True, padx=20, pady=10)
-
-    lienzo = tk.Canvas(contenedor_scroll, bg=NEGRO_FONDO, highlightthickness=0)
-    barra = ttk.Scrollbar(contenedor_scroll, orient="vertical", command=lienzo.yview)
-    panel = tk.Frame(lienzo, bg=NEGRO_FONDO)
-
-    win = lienzo.create_window((0, 0), window=panel, anchor="nw")
-    panel.bind("<Configure>", lambda e: lienzo.configure(scrollregion=lienzo.bbox("all")))
-    lienzo.bind("<Configure>", lambda e: lienzo.itemconfigure(win, width=e.width))
-    lienzo.configure(yscrollcommand=barra.set)
-
-    lienzo.pack(side="left", fill="both", expand=True)
-    barra.pack(side="right", fill="y")
 
     opciones = [
         (
             "CONTROL DE ASISTENCIA",
-            f"Registra presentes, faltas, retardos y el tipo de incidencia para tu grupo ({usuario_activo['grupo']}).",
+            "Registra presentes, faltas, retardos e incidencias.",
             mostrar_asistencia
         ),
         (
             "REPORTES Y ALERTAS",
-            "Registra incidencias detalladas y niveles de riesgo para Dirección.",
+            "Registra incidencias detalladas para Dirección.",
             mostrar_reportes
         ),
         (
             "RESUMEN GENERAL",
-            "Consulta los datos generales de los grupos.",
-            mostrar_directivo
+            "Consulta el resumen general de la escuela.",
+            mostrar_resumen_docente
         )
     ]
 
     for nombre, descripcion, comando in opciones:
-        c = tk.Frame(
-            panel, bg=NEGRO_PANEL,
+        caja = tk.Frame(
+            contenido,
+            bg=NEGRO_PANEL,
             highlightbackground=BORDE_COLOR,
             highlightthickness=1,
-            padx=20, pady=15
+            padx=20,
+            pady=15
         )
-        c.pack(fill="x", padx=5, pady=6)
+        caja.pack(fill="x", padx=25, pady=7)
 
         tk.Label(
-            c, text=nombre, bg=NEGRO_PANEL, fg=TEXTO_BLANCO,
+            caja,
+            text=nombre,
+            bg=NEGRO_PANEL,
+            fg=TEXTO_BLANCO,
             font=("Segoe UI", 12, "bold")
         ).pack(anchor="w")
 
         tk.Label(
-            c, text=descripcion, bg=NEGRO_PANEL, fg=TEXTO_GRIS,
+            caja,
+            text=descripcion,
+            bg=NEGRO_PANEL,
+            fg=TEXTO_GRIS,
             font=("Segoe UI", 10)
         ).pack(anchor="w", pady=4)
 
-        boton(c, "ABRIR MÓDULO", comando, True).pack(
-            anchor="e", pady=(4, 0)
-        )
+        boton(caja, "ABRIR MÓDULO", comando, True).pack(anchor="e")
 
+# ---------------------- ASISTENCIA ----------------------
 
-# --- CONTROL DE ASISTENCIA (DOCENTE) ---
 def mostrar_asistencia():
     limpiar_contenido()
-    grupo_asignado = usuario_activo["grupo"] or GRADOS[0]
+    grupo = usuario_activo["grupo"]
+
     titulo(
-        f"Control de asistencia - Grupo {grupo_asignado}",
-        "Busca un alumno, marca su asistencia e indica qué incidencia tuvo."
+        f"Control de asistencia - Grupo {grupo}",
+        "Marca el estado de cada alumno y registra las incidencias."
     )
+
+    busqueda = tk.StringVar()
 
     barra_busqueda = tk.Frame(contenido, bg=NEGRO_FONDO)
     barra_busqueda.pack(fill="x", padx=25, pady=5)
 
     tk.Label(
-        barra_busqueda, text="Buscar alumno:",
-        bg=NEGRO_FONDO, fg=TEXTO_BLANCO,
-        font=("Segoe UI", 10, "bold")
-    ).pack(side="left", padx=(0, 10))
+        barra_busqueda,
+        text="Buscar alumno:",
+        bg=NEGRO_FONDO,
+        fg=TEXTO_BLANCO
+    ).pack(side="left", padx=(0, 8))
 
-    busqueda_var = tk.StringVar()
-    entrada_buscar = tk.Entry(
-        barra_busqueda, textvariable=busqueda_var,
-        font=("Segoe UI", 11), bg=NEGRO_PANEL, fg=TEXTO_BLANCO,
-        insertbackground=TEXTO_BLANCO, relief="flat", width=30
-    )
-    entrada_buscar.pack(side="left", ipady=4)
+    tk.Entry(
+        barra_busqueda,
+        textvariable=busqueda,
+        bg=NEGRO_PANEL,
+        fg=TEXTO_BLANCO,
+        insertbackground=TEXTO_BLANCO,
+        relief="flat",
+        width=30
+    ).pack(side="left", ipady=5)
 
-    zona_resumen = tk.Frame(contenido, bg=NEGRO_FONDO)
-    zona_resumen.pack(fill="x", padx=18, pady=8)
+    resumen = tk.Frame(contenido, bg=NEGRO_FONDO)
+    resumen.pack(fill="x", padx=18, pady=7)
 
-    acciones_asistencia = tk.Frame(contenido, bg=NEGRO_FONDO)
-    acciones_asistencia.pack(side="bottom", anchor="e", padx=25, pady=8)
-    boton(acciones_asistencia, "ANTERIOR", mostrar_menu_docente).pack(side="left", padx=5)
+    cont = tk.Frame(contenido, bg=NEGRO_PANEL)
+    cont.pack(fill="both", expand=True, padx=25, pady=5)
 
-    lista_contenedor = tk.Frame(
-        contenido, bg=NEGRO_PANEL,
-        highlightbackground=BORDE_COLOR, highlightthickness=1
-    )
-    lista_contenedor.pack(fill="both", expand=True, padx=25, pady=(0, 8))
-
-    lienzo = tk.Canvas(lista_contenedor, bg=NEGRO_PANEL, highlightthickness=0)
-    barra = ttk.Scrollbar(lista_contenedor, orient="vertical", command=lienzo.yview)
+    lienzo = tk.Canvas(cont, bg=NEGRO_PANEL, highlightthickness=0)
+    scroll = ttk.Scrollbar(cont, orient="vertical", command=lienzo.yview)
     lista = tk.Frame(lienzo, bg=NEGRO_PANEL)
 
-    ventana_lista = lienzo.create_window((0, 0), window=lista, anchor="nw")
+    win = lienzo.create_window((0, 0), window=lista, anchor="nw")
 
     lista.bind(
         "<Configure>",
@@ -422,461 +615,752 @@ def mostrar_asistencia():
     )
     lienzo.bind(
         "<Configure>",
-        lambda e: lienzo.itemconfigure(ventana_lista, width=e.width)
+        lambda e: lienzo.itemconfigure(win, width=e.width)
     )
-    lienzo.configure(yscrollcommand=barra.set)
 
+    lienzo.configure(yscrollcommand=scroll.set)
     lienzo.pack(side="left", fill="both", expand=True)
-    barra.pack(side="right", fill="y")
+    scroll.pack(side="right", fill="y")
 
     def actualizar_resumen():
-        for w in zona_resumen.winfo_children():
+        for w in resumen.winfo_children():
             w.destroy()
 
-        p, f, r, i = resumen_grado(grupo_asignado)
-        tarjeta(zona_resumen, "ASISTIERON", p, "Presentes")
-        tarjeta(zona_resumen, "FALTARON", f, "Inasistencias")
-        tarjeta(zona_resumen, "RETARDOS", r, "Llegadas tarde")
-        tarjeta(zona_resumen, "INCIDENCIAS", i, "Alumnos reportados")
+        p, f, r, i = resumen_grado(grupo)
 
-    def cargar_lista(filtro=""):
+        tarjeta(resumen, "ASISTIERON", p, "Presentes")
+        tarjeta(resumen, "FALTARON", f, "Inasistencias")
+        tarjeta(resumen, "RETARDOS", r, "Llegadas tarde")
+        tarjeta(resumen, "INCIDENCIAS", i, "Alumnos reportados")
+
+    def cargar(filtro=""):
         for w in lista.winfo_children():
             w.destroy()
 
         encabezado = tk.Frame(lista, bg=VINO_OSCURO)
         encabezado.pack(fill="x")
 
-        tk.Label(
-            encabezado, text="ALUMNO",
-            bg=VINO_OSCURO, fg=TEXTO_BLANCO,
-            font=("Segoe UI", 10, "bold"),
-            width=28, anchor="w"
-        ).pack(side="left", padx=12, pady=10)
-
-        tk.Label(
-            encabezado, text="ESTADO",
-            bg=VINO_OSCURO, fg=TEXTO_BLANCO,
-            font=("Segoe UI", 10, "bold")
-        ).pack(side="left", padx=5)
-
-        tk.Label(
-            encabezado, text="INCIDENCIA",
-            bg=VINO_OSCURO, fg=TEXTO_BLANCO,
-            font=("Segoe UI", 10, "bold")
-        ).pack(side="left", padx=12)
-
-        tk.Label(
-            encabezado, text="TIPO DE INCIDENCIA",
-            bg=VINO_OSCURO, fg=TEXTO_BLANCO,
-            font=("Segoe UI", 10, "bold")
-        ).pack(side="left", padx=10)
-
-        filtro_min = filtro.lower().strip()
-        contador_mostrados = 0
+        for texto, ancho in [
+            ("ALUMNO", 28),
+            ("ESTADO", 30),
+            ("INCIDENCIA", 12),
+            ("TIPO DE INCIDENCIA", 23)
+        ]:
+            tk.Label(
+                encabezado,
+                text=texto,
+                width=ancho,
+                anchor="w",
+                bg=VINO_OSCURO,
+                fg=TEXTO_BLANCO,
+                font=("Segoe UI", 9, "bold")
+            ).pack(side="left", padx=5, pady=8)
 
         for indice, alumno in enumerate(ALUMNOS):
-            if filtro_min and filtro_min not in alumno.lower():
+            if filtro and filtro.lower() not in alumno.lower():
                 continue
 
-            contador_mostrados += 1
-            color = NEGRO_PANEL if contador_mostrados % 2 == 0 else "#161616"
+            color = "#161616" if indice % 2 else NEGRO_PANEL
             fila = tk.Frame(lista, bg=color)
             fila.pack(fill="x")
 
             tk.Label(
-                fila, text=f"{indice + 1:02d}. {alumno}",
-                bg=color, fg=TEXTO_BLANCO,
-                font=("Segoe UI", 9),
-                width=28, anchor="w"
-            ).pack(side="left", padx=12, pady=6)
+                fila,
+                text=f"{indice + 1:02d}. {alumno}",
+                width=28,
+                anchor="w",
+                bg=color,
+                fg=TEXTO_BLANCO,
+                font=("Segoe UI", 9)
+            ).pack(side="left", padx=5, pady=6)
 
-            estado_var = tk.StringVar(
-                value=ESTADOS.setdefault(grupo_asignado, {}).get(alumno, "Asistio")
+            estado = tk.StringVar(
+                value=ESTADOS[grupo].get(alumno, "Asistio")
             )
 
-            def al_cambiar_estado(nom=alumno, var=estado_var):
-                ESTADOS[grupo_asignado][nom] = var.get()
+            def cambiar_estado(n=alumno, v=estado):
+                ESTADOS[grupo][n] = v.get()
                 actualizar_resumen()
 
-            for texto_rb, valor_rb in [
+            for texto, valor in [
                 ("Asistió", "Asistio"),
                 ("Faltó", "Falto"),
                 ("Retardo", "Retardo")
             ]:
                 tk.Radiobutton(
-                    fila, text=texto_rb,
-                    variable=estado_var, value=valor_rb,
-                    bg=color, fg=TEXTO_BLANCO,
+                    fila,
+                    text=texto,
+                    variable=estado,
+                    value=valor,
+                    command=cambiar_estado,
+                    bg=color,
+                    fg=TEXTO_BLANCO,
                     selectcolor=VINO_PRIMARIO,
                     activebackground=color,
                     activeforeground=TEXTO_BLANCO,
-                    font=("Segoe UI", 9),
-                    command=al_cambiar_estado
-                ).pack(side="left", padx=3)
+                    font=("Segoe UI", 8)
+                ).pack(side="left", padx=2)
 
-            incidencia_actual = INCIDENCIAS.setdefault(grupo_asignado, {}).get(alumno)
-            tiene_inc_var = tk.BooleanVar(value=bool(incidencia_actual))
-            tipo_inc_var = tk.StringVar(
-                value=incidencia_actual if incidencia_actual in TIPOS_INCIDENCIA else TIPOS_INCIDENCIA[0]
-            )
+            actual = INCIDENCIAS[grupo].get(alumno)
+            marcada = tk.BooleanVar(value=bool(actual))
+            tipo = tk.StringVar(value=actual or TIPOS_INCIDENCIA[0])
 
-            combo_inc = ttk.Combobox(
+            combo = ttk.Combobox(
                 fila,
-                textvariable=tipo_inc_var,
+                textvariable=tipo,
                 values=TIPOS_INCIDENCIA,
-                state="readonly" if tiene_inc_var.get() else "disabled",
-                width=18
+                state="readonly" if actual else "disabled",
+                width=17
             )
 
-            def al_seleccionar_tipo(event=None, nom=alumno, chk=tiene_inc_var, cmb_var=tipo_inc_var):
-                if chk.get():
-                    INCIDENCIAS[grupo_asignado][nom] = cmb_var.get()
-                    actualizar_resumen()
-
-            def al_cambiar_incidencia(nom=alumno, chk=tiene_inc_var, cmb_var=tipo_inc_var, cmb_widget=combo_inc):
-                if chk.get():
-                    cmb_widget.configure(state="readonly")
-                    INCIDENCIAS[grupo_asignado][nom] = cmb_var.get()
-                else:
-                    cmb_widget.configure(state="disabled")
-                    INCIDENCIAS[grupo_asignado][nom] = None
+            def cambiar_inc(n=alumno, chk=marcada, var=tipo, cb=combo):
+                cb.configure(state="readonly" if chk.get() else "disabled")
+                INCIDENCIAS[grupo][n] = var.get() if chk.get() else None
                 actualizar_resumen()
 
             tk.Checkbutton(
-                fila, text="Sí",
-                variable=tiene_inc_var,
-                bg=color, fg=TEXTO_BLANCO,
+                fila,
+                text="Sí",
+                variable=marcada,
+                command=cambiar_inc,
+                bg=color,
+                fg=TEXTO_BLANCO,
                 selectcolor=VINO_PRIMARIO,
                 activebackground=color,
-                activeforeground=TEXTO_BLANCO,
-                command=al_cambiar_incidencia
-            ).pack(side="left", padx=12)
+                activeforeground=TEXTO_BLANCO
+            ).pack(side="left", padx=5)
 
-            combo_inc.bind("<<ComboboxSelected>>", al_seleccionar_tipo)
-            combo_inc.pack(side="left", padx=6)
+            def cambiar_tipo(event=None, n=alumno, var=tipo):
+                INCIDENCIAS[grupo][n] = var.get()
+                actualizar_resumen()
 
-        actualizar_resumen()
-        lienzo.update_idletasks()
-        lienzo.configure(scrollregion=lienzo.bbox("all"))
+            combo.bind("<<ComboboxSelected>>", cambiar_tipo)
+            combo.pack(side="left", padx=5)
 
-    busqueda_var.trace_add("write", lambda *args: cargar_lista(busqueda_var.get()))
-    cargar_lista()
+    busqueda.trace_add("write", lambda *_: cargar(busqueda.get()))
+    cargar()
 
-# --- JUSTIFICANTES (EXCLUSIVO DEL DIRECTOR) ---
+    acciones = tk.Frame(contenido, bg=NEGRO_FONDO)
+    acciones.pack(anchor="e", padx=25, pady=7)
+
+    boton(acciones, "ANTERIOR", mostrar_menu_docente).pack()
+
+# ---------------------- REPORTES ----------------------
+
+def mostrar_reportes():
+    limpiar_contenido()
+    titulo("Reportes y alertas", "Registra la incidencia y su nivel de riesgo.")
+
+    caja = tk.Frame(
+        contenido,
+        bg=NEGRO_PANEL,
+        highlightbackground=BORDE_COLOR,
+        highlightthickness=1,
+        padx=20,
+        pady=12
+    )
+    caja.pack(fill="both", expand=True, padx=25, pady=8)
+    caja.columnconfigure(1, weight=1)
+
+    alumno = tk.StringVar()
+    grupo = tk.StringVar(value=usuario_activo["grupo"] or GRADOS[0])
+    docente = tk.StringVar(value=usuario_activo["user"])
+    fecha = tk.StringVar(value=datetime.now().strftime("%d/%m/%Y"))
+    tipo = tk.StringVar(value=TIPOS_INCIDENCIA[0])
+    riesgo = tk.StringVar(value="Medio")
+
+    campo(caja, "Alumno", alumno, 0, ALUMNOS)
+    campo(caja, "Grado y grupo", grupo, 1, GRADOS, usuario_activo["rol"] == "Docente")
+    campo(caja, "Docente", docente, 2, None, usuario_activo["rol"] == "Docente")
+    campo(caja, "Fecha", fecha, 3)
+    campo(caja, "Incidencia ocurrida", tipo, 4, TIPOS_INCIDENCIA, True)
+    campo(caja, "Nivel de riesgo", riesgo, 5, ["Bajo", "Medio", "Alto"], True)
+
+    tk.Label(
+        caja,
+        text="Descripción:",
+        bg=NEGRO_PANEL,
+        fg=TEXTO_BLANCO,
+        font=("Segoe UI", 10, "bold")
+    ).grid(row=6, column=0, sticky="nw", padx=5, pady=5)
+
+    descripcion = tk.Text(
+        caja,
+        height=3,
+        bg=NEGRO_FONDO,
+        fg=TEXTO_BLANCO,
+        insertbackground=TEXTO_BLANCO,
+        relief="flat"
+    )
+    descripcion.grid(row=6, column=1, sticky="ew", padx=10, pady=5)
+
+    tk.Label(
+        caja,
+        text="Acción propuesta:",
+        bg=NEGRO_PANEL,
+        fg=TEXTO_BLANCO,
+        font=("Segoe UI", 10, "bold")
+    ).grid(row=7, column=0, sticky="nw", padx=5, pady=5)
+
+    accion = tk.Text(
+        caja,
+        height=2,
+        bg=NEGRO_FONDO,
+        fg=TEXTO_BLANCO,
+        insertbackground=TEXTO_BLANCO,
+        relief="flat"
+    )
+    accion.grid(row=7, column=1, sticky="ew", padx=10, pady=5)
+
+    apercibimiento = tk.BooleanVar()
+    plan = tk.BooleanVar()
+
+    tk.Checkbutton(
+        caja,
+        text="Generar apercibimiento",
+        variable=apercibimiento,
+        bg=NEGRO_PANEL,
+        fg=TEXTO_BLANCO,
+        selectcolor=VINO_PRIMARIO
+    ).grid(row=8, column=1, sticky="w", padx=10)
+
+    tk.Checkbutton(
+        caja,
+        text="Generar plan de recuperación",
+        variable=plan,
+        bg=NEGRO_PANEL,
+        fg=TEXTO_BLANCO,
+        selectcolor=VINO_PRIMARIO
+    ).grid(row=9, column=1, sticky="w", padx=10)
+
+    def generar():
+        if not alumno.get().strip() or not docente.get().strip():
+            messagebox.showwarning(
+                "Falta información",
+                "Completa el alumno y el docente."
+            )
+            return
+
+        rep = {
+            "Alumno": alumno.get().strip(),
+            "Grado": grupo.get(),
+            "Docente": docente.get().strip(),
+            "Fecha": fecha.get(),
+            "Tipo": tipo.get(),
+            "Riesgo": riesgo.get(),
+            "Descripción": descripcion.get("1.0", "end").strip(),
+            "Acción": accion.get("1.0", "end").strip(),
+            "Apercibimiento": apercibimiento.get(),
+            "Plan de recuperación": plan.get()
+        }
+
+        REPORTES.append(rep)
+        # Guardar en MySQL
+        try:
+            carga_masiva_reportes([(rep["Alumno"], rep["Grado"], rep["Docente"], rep["Fecha"], rep["Tipo"], rep["Riesgo"], rep["Descripción"], rep["Acción"])])
+        except Exception as e:
+            print("No se guardo en MySQL:", e)
+
+        if rep["Grado"] in ESTADOS and rep["Alumno"] in ESTADOS[rep["Grado"]]:
+            if rep["Tipo"] == "Inasistencia":
+                ESTADOS[rep["Grado"]][rep["Alumno"]] = "Falto"
+            elif rep["Tipo"] == "Retardo":
+                ESTADOS[rep["Grado"]][rep["Alumno"]] = "Retardo"
+            else:
+                INCIDENCIAS[rep["Grado"]][rep["Alumno"]] = rep["Tipo"]
+
+        messagebox.showinfo(
+            "Reporte generado",
+            f"Reporte registrado.\nTotal en esta sesión: {len(REPORTES)}"
+        )
+
+    acciones = tk.Frame(caja, bg=NEGRO_PANEL)
+    acciones.grid(row=10, column=0, columnspan=2, pady=10)
+
+    boton(acciones, "GENERAR REPORTE", generar, True).pack(side="left", padx=5)
+    boton(acciones, "ANTERIOR", mostrar_menu_docente).pack(side="left", padx=5)
+
+# ---------------------- JUSTIFICANTES ----------------------
+
 def mostrar_justificante():
     if usuario_activo["rol"] != "Director":
-        messagebox.showwarning("Acceso restringido", "Solo el director puede generar justificantes.")
-        mostrar_menu_docente()
+        messagebox.showwarning(
+            "Acceso restringido",
+            "Solo el director puede generar justificantes."
+        )
         return
 
     limpiar_contenido()
-    titulo("Generar justificante (Dirección)", "Completa los datos de la inasistencia del alumno.")
+    titulo(
+        "Generar justificante (Dirección)",
+        "Completa los datos de la inasistencia."
+    )
 
-    cuerpo = tk.Frame(contenido, bg=NEGRO_FONDO)
-    cuerpo.pack(fill="both", expand=True, padx=25, pady=5)
-
-    lienzo = tk.Canvas(cuerpo, bg=NEGRO_FONDO, highlightthickness=0)
-    barra = ttk.Scrollbar(
-        cuerpo, orient="vertical", command=lienzo.yview
+    caja = tk.Frame(
+        contenido,
+        bg=NEGRO_PANEL,
+        highlightbackground=BORDE_COLOR,
+        highlightthickness=1,
+        padx=20,
+        pady=12
     )
-    formulario = tk.Frame(lienzo, bg=NEGRO_FONDO)
-
-    win = lienzo.create_window(
-        (0, 0), window=formulario, anchor="nw"
-    )
-    formulario.bind(
-        "<Configure>",
-        lambda e: lienzo.configure(scrollregion=lienzo.bbox("all"))
-    )
-    lienzo.bind(
-        "<Configure>",
-        lambda e: lienzo.itemconfigure(win, width=e.width)
-    )
-    lienzo.configure(yscrollcommand=barra.set)
-    lienzo.pack(side="left", fill="both", expand=True)
-    barra.pack(side="right", fill="y")
+    caja.pack(fill="both", expand=True, padx=25, pady=8)
+    caja.columnconfigure(1, weight=1)
 
     variables = {
         "Alumno": tk.StringVar(),
         "Grado y grupo": tk.StringVar(value=GRADOS[0]),
         "Emitido por": tk.StringVar(value=usuario_activo["user"]),
-        "Fecha de falta": tk.StringVar(
-            value=datetime.now().strftime("%d/%m/%Y")
-        ),
+        "Fecha de falta": tk.StringVar(value=datetime.now().strftime("%d/%m/%Y")),
         "Días de ausencia": tk.StringVar(value="1"),
         "Motivo": tk.StringVar(value="Enfermedad"),
         "Tutor": tk.StringVar(),
         "Teléfono": tk.StringVar()
     }
 
-    caja = tk.Frame(
-        formulario, bg=NEGRO_PANEL,
-        highlightbackground=BORDE_COLOR,
-        highlightthickness=1, padx=20, pady=12
-    )
-    caja.pack(fill="x", pady=5)
+    for i, (nombre, var) in enumerate(variables.items()):
+        opciones = None
 
-    fila = 0
-    for campo_key, variable in variables.items():
-        tk.Label(
-            caja, text=campo_key + ":",
-            bg=NEGRO_PANEL, fg=TEXTO_BLANCO,
-            font=("Segoe UI", 10, "bold")
-        ).grid(row=fila, column=0, sticky="w", pady=5, padx=5)
+        if nombre == "Alumno":
+            opciones = ALUMNOS
+        elif nombre == "Grado y grupo":
+            opciones = GRADOS
+        elif nombre == "Motivo":
+            opciones = [
+                "Enfermedad",
+                "Cita médica",
+                "Asunto familiar",
+                "Trámite",
+                "Otro"
+            ]
 
-        if campo_key == "Alumno":
-            entrada = ttk.Combobox(
-                caja, textvariable=variable,
-                values=ALUMNOS
-            )
-        elif campo_key == "Grado y grupo":
-            entrada = ttk.Combobox(
-                caja, textvariable=variable,
-                values=GRADOS, state="readonly"
-            )
-        elif campo_key == "Emitido por":
-            entrada = tk.Entry(
-                caja, textvariable=variable, state="readonly",
-                bg=NEGRO_FONDO, fg=TEXTO_BLANCO, relief="flat"
-            )
-        elif campo_key == "Motivo":
-            entrada = ttk.Combobox(
-                caja, textvariable=variable,
-                values=[
-                    "Enfermedad", "Cita médica",
-                    "Asunto familiar", "Trámite", "Otro"
-                ],
-                state="readonly"
-            )
-        elif campo_key == "Días de ausencia":
-            entrada = tk.Spinbox(
-                caja, from_=1, to=30,
-                textvariable=variable, bg=NEGRO_FONDO,
-                fg=TEXTO_BLANCO, buttonbackground=VINO_PRIMARIO
-            )
-        elif campo_key == "Teléfono":
-            entrada = tk.Entry(
-                caja, textvariable=variable, bg=NEGRO_FONDO,
-                fg=TEXTO_BLANCO, insertbackground=TEXTO_BLANCO, relief="flat"
-            )
-            entrada.configure(
-                validate="key",
-                validatecommand=(
-                    ventana.register(
-                        lambda p: p.isdigit() or p == ""
-                    ),
-                    "%P"
-                )
-            )
+        if nombre == "Emitido por":
+            campo(caja, nombre, var, i)
+            caja.grid_slaves(row=i, column=1)[0].configure(state="readonly")
+        elif opciones:
+            campo(caja, nombre, var, i, opciones, nombre != "Alumno")
         else:
-            entrada = tk.Entry(
-                caja, textvariable=variable, bg=NEGRO_FONDO,
-                fg=TEXTO_BLANCO, insertbackground=TEXTO_BLANCO, relief="flat"
-            )
-
-        entrada.grid(
-            row=fila, column=1, sticky="ew",
-            padx=10, pady=5, ipady=4
-        )
-        fila += 1
-
-    caja.columnconfigure(1, weight=1)
+            campo(caja, nombre, var, i)
 
     tk.Label(
-        caja, text="Descripción:",
-        bg=NEGRO_PANEL, fg=TEXTO_BLANCO,
+        caja,
+        text="Descripción:",
+        bg=NEGRO_PANEL,
+        fg=TEXTO_BLANCO,
         font=("Segoe UI", 10, "bold")
-    ).grid(row=fila, column=0, sticky="nw", padx=5, pady=5)
+    ).grid(row=8, column=0, sticky="nw", padx=5, pady=5)
 
     descripcion = tk.Text(
-        caja, height=3, font=("Segoe UI", 10), bg=NEGRO_FONDO,
-        fg=TEXTO_BLANCO, insertbackground=TEXTO_BLANCO, relief="flat"
+        caja,
+        height=3,
+        bg=NEGRO_FONDO,
+        fg=TEXTO_BLANCO,
+        relief="flat"
     )
-    descripcion.grid(
-        row=fila, column=1, sticky="ew",
-        padx=10, pady=5
-    )
-
-    def limpiar_formulario():
-        for campo_key, variable in variables.items():
-            if campo_key == "Grado y grupo":
-                variable.set(GRADOS[0])
-            elif campo_key == "Emitido por":
-                variable.set(usuario_activo["user"])
-            elif campo_key == "Fecha de falta":
-                variable.set(datetime.now().strftime("%d/%m/%Y"))
-            elif campo_key == "Días de ausencia":
-                variable.set("1")
-            elif campo_key == "Motivo":
-                variable.set("Enfermedad")
-            else:
-                variable.set("")
-        descripcion.delete("1.0", "end")
+    descripcion.grid(row=8, column=1, sticky="ew", padx=10, pady=5)
 
     def generar():
-        if not variables["Alumno"].get().strip():
+        if not variables["Alumno"].get().strip() or not variables["Tutor"].get().strip():
             messagebox.showwarning(
-                "Falta información", "Escribe o selecciona el nombre del alumno."
+                "Falta información",
+                "Completa el alumno y el tutor."
             )
             return
 
-        if not variables["Tutor"].get().strip():
-            messagebox.showwarning(
-                "Falta información", "Escribe el nombre del tutor."
-            )
-            return
-
-        datos = "\n".join(
-            f"{campo_key}: {variable.get()}"
-            for campo_key, variable in variables.items()
-        )
-        datos += "\nDescripción: " + descripcion.get("1.0", "end").strip()
+        datos = {k: v.get().strip() for k, v in variables.items()}
+        datos["Descripción"] = descripcion.get("1.0", "end").strip()
 
         JUSTIFICANTES.append(datos)
 
         messagebox.showinfo(
-            "Justificante generado",
-            datos + "\n\nEl justificante quedó registrado en esta sesión."
+            "Justificante registrado",
+            "El justificante quedó registrado en esta sesión."
         )
 
-    acciones = tk.Frame(formulario, bg=NEGRO_FONDO)
-    acciones.pack(pady=8)
+    acciones = tk.Frame(caja, bg=NEGRO_PANEL)
+    acciones.grid(row=9, column=0, columnspan=2, pady=10)
+
+    boton(acciones, "GENERAR JUSTIFICANTE", generar, True).pack(side="left", padx=5)
+    boton(acciones, "ANTERIOR", mostrar_directivo).pack(side="left", padx=5)
+
+# ---------------------- CARTA COMPROMISO PDF ----------------------
+
+def dibujar_texto_ajustado(
+    lienzo,
+    texto,
+    x,
+    y,
+    ancho_maximo,
+    fuente="Helvetica",
+    tamano_maximo=9,
+    tamano_minimo=6.5
+):
+    """Reduce automáticamente la letra para que el texto quepa en su espacio."""
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+
+    texto = str(texto or "").strip()
+    tamano = tamano_maximo
+
+    while tamano > tamano_minimo and stringWidth(texto, fuente, tamano) > ancho_maximo:
+        tamano -= 0.25
+
+    lienzo.setFont(fuente, max(tamano, tamano_minimo))
+    lienzo.drawString(x, y, texto)
+
+def generar_pdf_carta(datos):
+    """Escribe fecha, alumno y grado sobre la plantilla PDF original."""
+    base = os.path.dirname(os.path.abspath(__file__))
+    plantilla = os.path.join(base, "cartacompromiso.pdf")
+
+    if not os.path.exists(plantilla):
+        plantilla = filedialog.askopenfilename(
+            title="Selecciona la plantilla cartacompromiso.pdf",
+            filetypes=[("Archivo PDF", "*.pdf")]
+        )
+
+        if not plantilla:
+            return None
+
+    lector = PdfReader(plantilla)
+
+    if not lector.pages:
+        raise ValueError("La plantilla PDF no contiene páginas.")
+
+    pagina = lector.pages[0]
+    ancho = float(pagina.mediabox.width)
+    alto = float(pagina.mediabox.height)
+
+    memoria = BytesIO()
+    lienzo = canvas.Canvas(memoria, pagesize=(ancho, alto))
+    lienzo.setFillColorRGB(0, 0, 0)
+
+    dibujar_texto_ajustado(
+        lienzo,
+        datos.get("Fecha", ""),
+        398,
+        alto - 82,
+        ancho_maximo=125,
+        tamano_maximo=9,
+        tamano_minimo=7
+    )
+
+    dibujar_texto_ajustado(
+        lienzo,
+        datos.get("Alumno", ""),
+        170,
+        alto - 163,
+        ancho_maximo=max(120, ancho - 205),
+        tamano_maximo=9,
+        tamano_minimo=6.5
+    )
+
+    dibujar_texto_ajustado(
+        lienzo,
+        datos.get("Grado", ""),
+        143,
+        alto - 189,
+        ancho_maximo=220,
+        tamano_maximo=9,
+        tamano_minimo=7
+    )
+
+    lienzo.save()
+    memoria.seek(0)
+
+    capa = PdfReader(memoria)
+    pagina.merge_page(capa.pages[0])
+
+    escritor = PdfWriter()
+    escritor.add_page(pagina)
+
+    for p in lector.pages[1:]:
+        escritor.add_page(p)
+
+    ruta = filedialog.asksaveasfilename(
+        title="Guardar carta compromiso",
+        defaultextension=".pdf",
+        initialfile="Carta_Compromiso.pdf",
+        filetypes=[("Archivo PDF", "*.pdf")]
+    )
+
+    if not ruta:
+        return None
+
+    with open(ruta, "wb") as archivo:
+        escritor.write(archivo)
+
+    return ruta
+
+def abrir_archivo_pdf(ruta):
+    """Abre un PDF con el programa predeterminado del equipo."""
+    if not ruta or not os.path.exists(ruta):
+        messagebox.showwarning(
+            "Archivo no encontrado",
+            "No se encontró el archivo PDF en la ubicación guardada."
+        )
+        return
+
+    try:
+        if sys.platform.startswith("win"):
+            os.startfile(ruta)
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", ruta])
+        else:
+            subprocess.Popen(["xdg-open", ruta])
+    except Exception as error:
+        messagebox.showerror(
+            "No se pudo abrir",
+            f"No fue posible abrir el PDF.\n\nDetalle: {error}"
+        )
+
+def mostrar_historial_cartas():
+    """Muestra todas las cartas compromiso guardadas anteriormente."""
+    if usuario_activo["rol"] != "Director":
+        messagebox.showwarning(
+            "Acceso restringido",
+            "Solo el director puede consultar las cartas compromiso."
+        )
+        return
+
+    limpiar_contenido()
+
+    titulo(
+        "Historial de cartas compromiso",
+        "Consulta y abre los archivos PDF generados anteriormente."
+    )
+
+    panel = tk.Frame(
+        contenido,
+        bg=NEGRO_PANEL,
+        highlightbackground=BORDE_COLOR,
+        highlightthickness=1,
+        padx=12,
+        pady=12
+    )
+    panel.pack(fill="both", expand=True, padx=25, pady=10)
+
+    columnas = ("Alumno", "Grado", "Tutor", "Fecha", "Motivo")
+
+    tabla = ttk.Treeview(
+        panel,
+        columns=columnas,
+        show="headings",
+        selectmode="browse"
+    )
+
+    tabla.heading("Alumno", text="Alumno")
+    tabla.heading("Grado", text="Grado y grupo")
+    tabla.heading("Tutor", text="Padre / Madre / Tutor")
+    tabla.heading("Fecha", text="Fecha")
+    tabla.heading("Motivo", text="Motivo")
+
+    tabla.column("Alumno", width=190, minwidth=120)
+    tabla.column("Grado", width=100, minwidth=80, anchor="center")
+    tabla.column("Tutor", width=190, minwidth=120)
+    tabla.column("Fecha", width=100, minwidth=80, anchor="center")
+    tabla.column("Motivo", width=180, minwidth=120)
+
+    scroll_y = ttk.Scrollbar(
+        panel,
+        orient="vertical",
+        command=tabla.yview
+    )
+
+    scroll_x = ttk.Scrollbar(
+        panel,
+        orient="horizontal",
+        command=tabla.xview
+    )
+
+    tabla.configure(
+        yscrollcommand=scroll_y.set,
+        xscrollcommand=scroll_x.set
+    )
+
+    tabla.pack(side="top", fill="both", expand=True)
+    scroll_y.pack(side="right", fill="y")
+    scroll_x.pack(side="bottom", fill="x")
+
+    def cargar_tabla():
+        tabla.delete(*tabla.get_children())
+
+        for indice, carta in enumerate(CARTAS_COMPROMISO):
+            tabla.insert(
+                "",
+                "end",
+                iid=str(indice),
+                values=(
+                    carta.get("Alumno", ""),
+                    carta.get("Grado", ""),
+                    carta.get("Tutor", ""),
+                    carta.get("Fecha", ""),
+                    carta.get("Motivo", "")
+                )
+            )
+
+        contador.config(
+            text=f"Total de cartas registradas: {len(CARTAS_COMPROMISO)}"
+        )
+
+    def abrir_seleccionada(event=None):
+        seleccion = tabla.selection()
+
+        if not seleccion:
+            messagebox.showwarning(
+                "Selecciona una carta",
+                "Primero selecciona una carta del historial."
+            )
+            return
+
+        indice = int(seleccion[0])
+        carta = CARTAS_COMPROMISO[indice]
+        ruta = carta.get("PDF", "")
+
+        abrir_archivo_pdf(ruta)
+
+    def ver_detalles():
+        seleccion = tabla.selection()
+
+        if not seleccion:
+            messagebox.showwarning(
+                "Selecciona una carta",
+                "Primero selecciona una carta del historial."
+            )
+            return
+
+        indice = int(seleccion[0])
+        carta = CARTAS_COMPROMISO[indice]
+
+        detalles = (
+            f"Alumno: {carta.get('Alumno', '')}\n"
+            f"Grado: {carta.get('Grado', '')}\n"
+            f"Tutor: {carta.get('Tutor', '')}\n"
+            f"Fecha: {carta.get('Fecha', '')}\n"
+            f"Motivo: {carta.get('Motivo', '')}\n"
+            f"Compromiso: {carta.get('Compromiso', '')}\n"
+            f"Observaciones: {carta.get('Observaciones', '')}\n"
+            f"Director: {carta.get('Director', '')}\n\n"
+            f"Archivo PDF: {carta.get('PDF', '')}"
+        )
+
+        messagebox.showinfo("Detalles de la carta", detalles)
+
+    tabla.bind("<Double-1>", abrir_seleccionada)
+
+    contador = tk.Label(
+        contenido,
+        text="",
+        bg=NEGRO_FONDO,
+        fg=TEXTO_GRIS,
+        font=("Segoe UI", 9)
+    )
+    contador.pack(anchor="w", padx=28, pady=(0, 5))
+
+    cargar_tabla()
+
+    acciones = tk.Frame(contenido, bg=NEGRO_FONDO)
+    acciones.pack(fill="x", padx=25, pady=8)
 
     boton(
-        acciones, "GENERAR JUSTIFICANTE", generar, True
-    ).pack(side="left", padx=5)
+        acciones,
+        "ABRIR CARTA PDF",
+        abrir_seleccionada,
+        True
+    ).pack(side="left", padx=4)
 
     boton(
-        acciones, "LIMPIAR", limpiar_formulario
-    ).pack(side="left", padx=5)
+        acciones,
+        "VER DETALLES",
+        ver_detalles
+    ).pack(side="left", padx=4)
 
     boton(
-        acciones, "ANTERIOR", mostrar_directivo
-    ).pack(side="left", padx=5)
+        acciones,
+        "ACTUALIZAR HISTORIAL",
+        cargar_tabla
+    ).pack(side="left", padx=4)
 
+    boton(
+        acciones,
+        "ANTERIOR",
+        mostrar_carta_compromiso
+    ).pack(side="right", padx=4)
 
-# --- CARTAS COMPROMISO (EXCLUSIVO DEL DIRECTOR) ---
 def mostrar_carta_compromiso():
     if usuario_activo["rol"] != "Director":
-        messagebox.showwarning("Acceso restringido", "Solo el director puede generar cartas compromiso.")
+        messagebox.showwarning(
+            "Acceso restringido",
+            "Solo el director puede generar cartas compromiso."
+        )
         mostrar_menu_docente()
         return
 
     limpiar_contenido()
-    titulo("Generar carta compromiso (Dirección)", "Registra los acuerdos y compromisos con el alumno y tutor.")
+
+    titulo(
+        "Generar carta compromiso (Dirección)",
+        "Completa los datos. El sistema colocará fecha, alumno y grupo en la plantilla PDF."
+    )
 
     caja = tk.Frame(
-        contenido, bg=NEGRO_PANEL,
+        contenido,
+        bg=NEGRO_PANEL,
         highlightbackground=BORDE_COLOR,
         highlightthickness=1,
-        padx=20, pady=12
+        padx=20,
+        pady=12
     )
     caja.pack(fill="both", expand=True, padx=25, pady=8)
+    caja.columnconfigure(1, weight=1)
 
     alumno_var = tk.StringVar()
     grado_var = tk.StringVar(value=GRADOS[0])
     tutor_var = tk.StringVar()
     fecha_var = tk.StringVar(value=datetime.now().strftime("%d/%m/%Y"))
     motivo_var = tk.StringVar(value="Conducta")
-    compromisos_var = tk.StringVar(value="Asistencia puntual y seguimiento diario en casa")
+    compromisos_var = tk.StringVar(
+        value="Asistencia puntual y seguimiento diario en casa"
+    )
 
-    caja.columnconfigure(1, weight=1)
+    campo(caja, "Alumno", alumno_var, 0, ALUMNOS)
+    campo(caja, "Grado y grupo", grado_var, 1, GRADOS, True)
+    campo(caja, "Padre / Madre / Tutor", tutor_var, 2)
+    campo(caja, "Fecha", fecha_var, 3)
 
-    def fila_campo(texto, widget_creator, fila):
-        tk.Label(
-            caja, text=texto + ":",
-            bg=NEGRO_PANEL, fg=TEXTO_BLANCO,
-            font=("Segoe UI", 10, "bold")
-        ).grid(row=fila, column=0, sticky="w", pady=5)
-        w = widget_creator()
-        w.grid(row=fila, column=1, sticky="ew", padx=10, pady=4, ipady=3)
-        return w
-
-    fila_campo(
-        "Alumno",
-        lambda: ttk.Combobox(caja, textvariable=alumno_var, values=ALUMNOS),
-        0
-    )
-    fila_campo(
-        "Grado y grupo",
-        lambda: ttk.Combobox(caja, textvariable=grado_var, values=GRADOS, state="readonly"),
-        1
-    )
-    fila_campo(
-        "Padre / Madre / Tutor",
-        lambda: tk.Entry(
-            caja, textvariable=tutor_var, bg=NEGRO_FONDO,
-            fg=TEXTO_BLANCO, insertbackground=TEXTO_BLANCO, relief="flat"
-        ),
-        2
-    )
-    fila_campo(
-        "Fecha",
-        lambda: tk.Entry(
-            caja, textvariable=fecha_var, bg=NEGRO_FONDO,
-            fg=TEXTO_BLANCO, insertbackground=TEXTO_BLANCO, relief="flat"
-        ),
-        3
-    )
-    fila_campo(
+    campo(
+        caja,
         "Motivo principal",
-        lambda: ttk.Combobox(
-            caja, textvariable=motivo_var,
-            values=["Conducta", "Inasistencia reiterada", "Bajo rendimiento / Tareas", "Convivencia escolar", "Otro"],
-            state="readonly"
-        ),
-        4
+        motivo_var,
+        4,
+        [
+            "Conducta",
+            "Inasistencia reiterada",
+            "Bajo rendimiento / Tareas",
+            "Convivencia escolar",
+            "Otro"
+        ],
+        True
     )
-    fila_campo(
-        "Compromiso acordado",
-        lambda: tk.Entry(
-            caja, textvariable=compromisos_var, bg=NEGRO_FONDO,
-            fg=TEXTO_BLANCO, insertbackground=TEXTO_BLANCO, relief="flat"
-        ),
-        5
-    )
+
+    campo(caja, "Compromiso acordado", compromisos_var, 5)
 
     tk.Label(
-        caja, text="Observaciones / Acuerdos:",
-        bg=NEGRO_PANEL, fg=TEXTO_BLANCO,
+        caja,
+        text="Observaciones / Acuerdos:",
+        bg=NEGRO_PANEL,
+        fg=TEXTO_BLANCO,
         font=("Segoe UI", 10, "bold")
-    ).grid(row=6, column=0, sticky="nw", pady=5)
+    ).grid(row=6, column=0, sticky="nw", padx=5, pady=5)
 
     observaciones = tk.Text(
-        caja, height=3, font=("Segoe UI", 10), bg=NEGRO_FONDO,
-        fg=TEXTO_BLANCO, insertbackground=TEXTO_BLANCO, relief="flat"
+        caja,
+        height=4,
+        bg=NEGRO_FONDO,
+        fg=TEXTO_BLANCO,
+        insertbackground=TEXTO_BLANCO,
+        relief="flat"
     )
-    observaciones.grid(row=6, column=1, sticky="ew", padx=10, pady=4)
-
-    def guardar_carta():
-        if not alumno_var.get().strip():
-            messagebox.showwarning("Falta información", "Escribe o selecciona el nombre del alumno.")
-            return
-        if not tutor_var.get().strip():
-            messagebox.showwarning("Falta información", "Escribe el nombre del padre, madre o tutor.")
-            return
-
-        carta = {
-            "Alumno": alumno_var.get().strip(),
-            "Grado": grado_var.get(),
-            "Tutor": tutor_var.get().strip(),
-            "Fecha": fecha_var.get().strip(),
-            "Motivo": motivo_var.get(),
-            "Compromiso": compromisos_var.get().strip(),
-            "Observaciones": observaciones.get("1.0", "end").strip(),
-            "Director": usuario_activo["user"]
-        }
-        CARTAS_COMPROMISO.append(carta)
-
-        messagebox.showinfo(
-            "Carta compromiso generada",
-            f"Alumno: {carta['Alumno']} ({carta['Grado']})\n"
-            f"Tutor: {carta['Tutor']}\n"
-            f"Motivo: {carta['Motivo']}\n"
-            f"Compromiso: {carta['Compromiso']}\n"
-            f"Fecha: {carta['Fecha']}\n\n"
-            f"Cartas compromiso registradas en esta sesión: {len(CARTAS_COMPROMISO)}"
-        )
+    observaciones.grid(row=6, column=1, sticky="ew", padx=10, pady=5)
 
     def limpiar_carta():
         alumno_var.set("")
@@ -884,849 +1368,846 @@ def mostrar_carta_compromiso():
         tutor_var.set("")
         fecha_var.set(datetime.now().strftime("%d/%m/%Y"))
         motivo_var.set("Conducta")
-        compromisos_var.set("Asistencia puntual y seguimiento diario en casa")
+        compromisos_var.set(
+            "Asistencia puntual y seguimiento diario en casa"
+        )
         observaciones.delete("1.0", "end")
 
-    botones = tk.Frame(caja, bg=NEGRO_PANEL)
-    botones.grid(row=7, column=0, columnspan=2, pady=10)
-
-    boton(botones, "GENERAR CARTA COMPROMISO", guardar_carta, True).pack(side="left", padx=5)
-    boton(botones, "LIMPIAR", limpiar_carta).pack(side="left", padx=5)
-    boton(botones, "ANTERIOR", mostrar_directivo).pack(side="left", padx=5)
-
-
-# --- REPORTES Y ALERTAS (DOCENTE) ---
-def mostrar_reportes():
-    limpiar_contenido()
-    titulo("Reportes y alertas", "Indica la incidencia ocurrida y su nivel de riesgo.")
-
-    caja = tk.Frame(
-        contenido, bg=NEGRO_PANEL,
-        highlightbackground=BORDE_COLOR,
-        highlightthickness=1,
-        padx=20, pady=12
-    )
-    caja.pack(fill="both", expand=True, padx=25, pady=8)
-
-    alumno = tk.StringVar()
-    grupo_inicial = usuario_activo["grupo"] if usuario_activo["grupo"] else "1° A"
-    grado = tk.StringVar(value=grupo_inicial)
-    docente = tk.StringVar(value=usuario_activo["user"] if usuario_activo["rol"] == "Docente" else "")
-    fecha = tk.StringVar(value=datetime.now().strftime("%d/%m/%Y"))
-    tipo = tk.StringVar(value=TIPOS_INCIDENCIA[0])
-    riesgo = tk.StringVar(value="Medio")
-    apercibimiento = tk.BooleanVar(value=False)
-    plan_apoyo = tk.BooleanVar(value=False)
-
-    caja.columnconfigure(1, weight=1)
-
-    def campo_form(texto, variable, fila, opciones=None, solo_lectura=False, editable_combo=False):
-        tk.Label(
-            caja, text=texto + ":",
-            bg=NEGRO_PANEL, fg=TEXTO_BLANCO,
-            font=("Segoe UI", 10, "bold")
-        ).grid(row=fila, column=0, sticky="w", pady=5)
-
-        if solo_lectura:
-            w = tk.Entry(
-                caja, textvariable=variable, state="readonly",
-                bg=NEGRO_FONDO, fg=TEXTO_BLANCO, relief="flat"
-            )
-        elif opciones:
-            w = ttk.Combobox(
-                caja, textvariable=variable,
-                values=opciones, state="normal" if editable_combo else "readonly"
-            )
-        else:
-            w = tk.Entry(
-                caja, textvariable=variable, bg=NEGRO_FONDO,
-                fg=TEXTO_BLANCO, insertbackground=TEXTO_BLANCO, relief="flat"
-            )
-
-        w.grid(
-            row=fila, column=1, sticky="ew",
-            padx=10, pady=4, ipady=3
-        )
-
-    campo_form("Alumno", alumno, 0, opciones=ALUMNOS, editable_combo=True)
-
-    es_docente = (usuario_activo["rol"] == "Docente")
-    campo_form(
-        "Grado y grupo", grado, 1,
-        GRADOS if not es_docente else None, solo_lectura=es_docente
-    )
-
-    campo_form("Docente", docente, 2, solo_lectura=es_docente)
-    campo_form("Fecha", fecha, 3)
-    campo_form("Incidencia ocurrida", tipo, 4, TIPOS_INCIDENCIA)
-    campo_form("Nivel de riesgo", riesgo, 5, ["Bajo", "Medio", "Alto"])
-
-    tk.Label(
-        caja, text="Descripción:",
-        bg=NEGRO_PANEL, fg=TEXTO_BLANCO,
-        font=("Segoe UI", 10, "bold")
-    ).grid(row=6, column=0, sticky="nw", pady=5)
-
-    descripcion = tk.Text(
-        caja, height=2, font=("Segoe UI", 10), bg=NEGRO_FONDO,
-        fg=TEXTO_BLANCO, insertbackground=TEXTO_BLANCO, relief="flat"
-    )
-    descripcion.grid(row=6, column=1, sticky="ew", padx=10, pady=4)
-
-    tk.Label(
-        caja, text="Acción propuesta:",
-        bg=NEGRO_PANEL, fg=TEXTO_BLANCO,
-        font=("Segoe UI", 10, "bold")
-    ).grid(row=7, column=0, sticky="nw", pady=5)
-
-    accion = tk.Text(
-        caja, height=2, font=("Segoe UI", 10), bg=NEGRO_FONDO,
-        fg=TEXTO_BLANCO, insertbackground=TEXTO_BLANCO, relief="flat"
-    )
-    accion.grid(row=7, column=1, sticky="ew", padx=10, pady=4)
-
-    tk.Checkbutton(
-        caja, text="Generar apercibimiento",
-        variable=apercibimiento, bg=NEGRO_PANEL, fg=TEXTO_BLANCO,
-        selectcolor=VINO_PRIMARIO, activebackground=NEGRO_PANEL,
-        activeforeground=TEXTO_BLANCO
-    ).grid(row=8, column=1, sticky="w", padx=10, pady=2)
-
-    tk.Checkbutton(
-        caja, text="Generar plan de recuperación",
-        variable=plan_apoyo, bg=NEGRO_PANEL, fg=TEXTO_BLANCO,
-        selectcolor=VINO_PRIMARIO, activebackground=NEGRO_PANEL,
-        activeforeground=TEXTO_BLANCO
-    ).grid(row=9, column=1, sticky="w", padx=10, pady=2)
-
-    def generar_reporte():
-        alumno_txt = alumno.get().strip()
-        if not alumno_txt:
+    def guardar_carta():
+        if not alumno_var.get().strip():
             messagebox.showwarning(
-                "Falta información", "Escribe o selecciona el nombre del alumno."
+                "Falta información",
+                "Selecciona o escribe el nombre del alumno."
             )
             return
 
-        if not docente.get().strip():
+        if not tutor_var.get().strip():
             messagebox.showwarning(
-                "Falta información", "Escribe el nombre del docente."
+                "Falta información",
+                "Escribe el nombre del padre, madre o tutor."
             )
             return
 
-        grado_txt = grado.get()
-        tipo_txt = tipo.get()
+        if not fecha_var.get().strip():
+            messagebox.showwarning(
+                "Falta información",
+                "Escribe la fecha."
+            )
+            return
 
-        reporte = {
-            "Alumno": alumno_txt,
-            "Grado": grado_txt,
-            "Docente": docente.get().strip(),
-            "Fecha": fecha.get(),
-            "Tipo": tipo_txt,
-            "Riesgo": riesgo.get(),
-            "Descripción": descripcion.get("1.0", "end").strip(),
-            "Acción": accion.get("1.0", "end").strip(),
-            "Apercibimiento": apercibimiento.get(),
-            "Plan de recuperación": plan_apoyo.get()
+        datos = {
+            "Alumno": alumno_var.get().strip(),
+            "Grado": grado_var.get().strip(),
+            "Tutor": tutor_var.get().strip(),
+            "Fecha": fecha_var.get().strip(),
+            "Motivo": motivo_var.get().strip(),
+            "Compromiso": compromisos_var.get().strip(),
+            "Observaciones": observaciones.get("1.0", "end").strip(),
+            "Director": usuario_activo["user"]
         }
 
-        REPORTES.append(reporte)
+        try:
+            ruta = generar_pdf_carta(datos)
 
-        if grado_txt in ESTADOS and alumno_txt in ESTADOS[grado_txt]:
-            if tipo_txt == "Inasistencia":
-                ESTADOS[grado_txt][alumno_txt] = "Falto"
-            elif tipo_txt == "Retardo":
-                ESTADOS[grado_txt][alumno_txt] = "Retardo"
-            else:
-                INCIDENCIAS[grado_txt][alumno_txt] = tipo_txt
+            if not ruta:
+                return
 
-        messagebox.showinfo(
-            "Reporte generado",
-            f"Alumno: {reporte['Alumno']}\n"
-            f"Grado: {reporte['Grado']}\n"
-            f"Incidencia: {reporte['Tipo']}\n"
-            f"Riesgo: {reporte['Riesgo']}\n"
-            f"Fecha: {reporte['Fecha']}\n"
-            f"Reportes registrados en esta sesión: {len(REPORTES)}"
-        )
+            datos["PDF"] = ruta
 
-    def limpiar_reporte():
-        alumno.set("")
-        if not es_docente:
-            grado.set("1° A")
-            docente.set("")
-        fecha.set(datetime.now().strftime("%d/%m/%Y"))
-        tipo.set(TIPOS_INCIDENCIA[0])
-        riesgo.set("Medio")
-        apercibimiento.set(False)
-        plan_apoyo.set(False)
-        descripcion.delete("1.0", "end")
-        accion.delete("1.0", "end")
+            CARTAS_COMPROMISO.append(datos)
+            guardar_historial_cartas()
 
-    botones = tk.Frame(caja, bg=NEGRO_PANEL)
-    botones.grid(row=10, column=0, columnspan=2, pady=10)
+            messagebox.showinfo(
+                "Carta generada correctamente",
+                "El PDF se creó y guardó correctamente.\n\n"
+                f"Alumno: {datos['Alumno']}\n"
+                f"Grado: {datos['Grado']}\n"
+                f"Fecha: {datos['Fecha']}\n\n"
+                f"Ubicación:\n{ruta}"
+            )
+
+            abrir_archivo_pdf(ruta)
+
+        except Exception as error:
+            messagebox.showerror(
+                "Error al generar PDF",
+                f"No se pudo generar la carta.\n\nDetalle: {error}"
+            )
+
+    acciones = tk.Frame(caja, bg=NEGRO_PANEL)
+    acciones.grid(row=7, column=0, columnspan=2, pady=12)
 
     boton(
-        botones, "GENERAR REPORTE", generar_reporte, True
+        acciones,
+        "GENERAR CARTA COMPROMISO PDF",
+        guardar_carta,
+        True
     ).pack(side="left", padx=5)
 
     boton(
-        botones, "LIMPIAR", limpiar_reporte
+        acciones,
+        "LIMPIAR",
+        limpiar_carta
     ).pack(side="left", padx=5)
 
     boton(
-        botones, "ANTERIOR", mostrar_menu_docente
+        acciones,
+        "VER CARTAS ANTERIORES",
+        mostrar_historial_cartas
     ).pack(side="left", padx=5)
 
+    boton(
+        acciones,
+        "ANTERIOR",
+        mostrar_directivo
+    ).pack(side="left", padx=5)
 
-# --- DASHBOARD DEL DIRECTOR (GRÁFICA + ALERTAS DE INCIDENCIAS DE TODOS LOS DOCENTES) ---
+# ---------------------- DASHBOARD DIRECTOR ----------------------
+
 def mostrar_dashboard_director():
     limpiar_contenido()
+
     titulo(
         "Dashboard Directivo",
-        "Desglose en tiempo real y alertas de incidencias registradas por todos los docentes."
+        "Comparativa de incidencias, faltas y retardos."
     )
 
-    barra_controles = tk.Frame(
-        contenido, bg=NEGRO_PANEL,
+    controles = tk.Frame(
+        contenido,
+        bg=NEGRO_PANEL,
+        padx=12,
+        pady=8
+    )
+    controles.pack(fill="x", padx=25, pady=5)
+
+    tk.Label(
+        controles,
+        text="Seleccionar grupo:",
+        bg=NEGRO_PANEL,
+        fg=TEXTO_BLANCO
+    ).pack(side="left", padx=5)
+
+    seleccion = tk.StringVar(value="Todos los grupos")
+
+    combo = ttk.Combobox(
+        controles,
+        textvariable=seleccion,
+        values=["Todos los grupos"] + GRADOS,
+        state="readonly",
+        width=20
+    )
+    combo.pack(side="left", padx=5)
+
+    boton(controles, "VOLVER", mostrar_directivo, True).pack(side="right")
+
+    zona = tk.Frame(contenido, bg=NEGRO_FONDO)
+    zona.pack(fill="x", padx=20, pady=8)
+
+    grafica = tk.Canvas(
+        contenido,
+        bg=NEGRO_PANEL,
         highlightbackground=BORDE_COLOR,
-        highlightthickness=1, padx=16, pady=10
+        highlightthickness=1,
+        height=300
     )
-    barra_controles.pack(fill="x", padx=25, pady=(0, 8))
+    grafica.pack(fill="both", expand=True, padx=25, pady=8)
 
-    tk.Label(
-        barra_controles, text="Seleccionar grupo:",
-        bg=NEGRO_PANEL, fg=TEXTO_BLANCO,
-        font=("Segoe UI", 10, "bold")
-    ).pack(side="left", padx=(0, 10))
-
-    opciones_grupo = ["Todos los grupos"] + GRADOS
-    grupo_sel_var = tk.StringVar(value="Todos los grupos")
-
-    combo_grupo = ttk.Combobox(
-        barra_controles, textvariable=grupo_sel_var,
-        values=opciones_grupo, state="readonly", width=22
-    )
-    combo_grupo.pack(side="left", padx=(0, 15))
-
-    tk.Canvas(barra_controles, width=14, height=14, bg="#E57373", highlightthickness=0).pack(side="left", padx=(8, 4))
-    tk.Label(
-        barra_controles, text="Incidencias",
-        bg=NEGRO_PANEL, fg=TEXTO_BLANCO, font=("Segoe UI", 9, "bold")
-    ).pack(side="left", padx=(0, 12))
-
-    tk.Canvas(barra_controles, width=14, height=14, bg="#FBBF24", highlightthickness=0).pack(side="left", padx=(0, 4))
-    tk.Label(
-        barra_controles, text="Faltas",
-        bg=NEGRO_PANEL, fg=TEXTO_BLANCO, font=("Segoe UI", 9, "bold")
-    ).pack(side="left", padx=(0, 12))
-
-    tk.Canvas(barra_controles, width=14, height=14, bg="#38BDF8", highlightthickness=0).pack(side="left", padx=(0, 4))
-    tk.Label(
-        barra_controles, text="Retardos",
-        bg=NEGRO_PANEL, fg=TEXTO_BLANCO, font=("Segoe UI", 9, "bold")
-    ).pack(side="left")
-
-    boton(
-        barra_controles, "VOLVER AL RESUMEN", mostrar_directivo, True
-    ).pack(side="right")
-
-    zona_desglose = tk.Frame(contenido, bg=NEGRO_FONDO)
-    zona_desglose.pack(fill="x", padx=20, pady=(0, 8))
-
-    panel_grafica = tk.Frame(
-        contenido, bg=NEGRO_PANEL,
-        highlightbackground=BORDE_COLOR,
-        highlightthickness=1, padx=14, pady=10
-    )
-    panel_grafica.pack(fill="both", expand=True, padx=25, pady=(0, 8))
-
-    lienzo_grafica = tk.Canvas(
-        panel_grafica, bg=NEGRO_FONDO,
-        highlightbackground=BORDE_COLOR, highlightthickness=1, height=230
-    )
-    lienzo_grafica.pack(fill="both", expand=True)
-
-    # Panel de alertas de incidencias de todos los docentes
-    panel_alertas_dash = tk.Frame(
-        contenido, bg=NEGRO_PANEL,
-        highlightbackground=BORDE_COLOR,
-        highlightthickness=1, padx=14, pady=10
-    )
-    panel_alertas_dash.pack(fill="both", expand=True, padx=25, pady=(0, 12))
-
-    tk.Label(
-        panel_alertas_dash,
-        text="Alertas de Incidencias Registradas por los Docentes",
-        bg=NEGRO_PANEL, fg=TEXTO_BLANCO,
-        font=("Segoe UI", 11, "bold")
-    ).pack(anchor="w", pady=(0, 5))
-
-    frame_alertas = tk.Frame(panel_alertas_dash, bg=NEGRO_PANEL)
-    frame_alertas.pack(fill="both", expand=True)
-
-    lienzo_alertas = tk.Canvas(frame_alertas, bg=NEGRO_PANEL, highlightthickness=0, height=130)
-    barra_alertas = ttk.Scrollbar(frame_alertas, orient="vertical", command=lienzo_alertas.yview)
-    scroll_alertas = tk.Frame(lienzo_alertas, bg=NEGRO_PANEL)
-
-    win_alt = lienzo_alertas.create_window((0, 0), window=scroll_alertas, anchor="nw")
-    scroll_alertas.bind("<Configure>", lambda e: lienzo_alertas.configure(scrollregion=lienzo_alertas.bbox("all")))
-    lienzo_alertas.bind("<Configure>", lambda e: lienzo_alertas.itemconfigure(win_alt, width=e.width))
-    lienzo_alertas.configure(yscrollcommand=barra_alertas.set)
-
-    lienzo_alertas.pack(side="left", fill="both", expand=True)
-    barra_alertas.pack(side="right", fill="y")
-
-    _ultimo_conteo_reportes = [len(REPORTES)]
-
-    def refrescar_alertas(seleccion):
-        for w in scroll_alertas.winfo_children():
+    def refrescar(event=None):
+        for w in zona.winfo_children():
             w.destroy()
 
-        alertas_visibles = []
-        for rep in REPORTES:
-            if seleccion != "Todos los grupos" and rep.get("Grado") != seleccion:
-                continue
-            alertas_visibles.append(("reporte", rep))
+        grafica.delete("all")
 
-        for g in (GRADOS if seleccion == "Todos los grupos" else [seleccion]):
-            for alum, inc_tipo in INCIDENCIAS.get(g, {}).items():
-                if inc_tipo:
-                    ya_en_reporte = any(
-                        r.get("Alumno") == alum and r.get("Grado") == g and r.get("Tipo") == inc_tipo
-                        for _, r in alertas_visibles
-                    )
-                    if not ya_en_reporte:
-                        alertas_visibles.append((
-                            "pase_lista",
-                            {
-                                "Alumno": alum,
-                                "Grado": g,
-                                "Tipo": inc_tipo,
-                                "Riesgo": "Medio",
-                                "Docente": f"Docente {g}",
-                                "Fecha": datetime.now().strftime("%d/%m/%Y"),
-                                "Descripción": "Marcada directamente en el pase de lista."
-                            }
-                        ))
-
-        if not alertas_visibles:
-            tk.Label(
-                scroll_alertas,
-                text="No hay alertas de incidencias registradas para este filtro.",
-                bg=NEGRO_PANEL, fg=TEXTO_GRIS, font=("Segoe UI", 9, "italic")
-            ).pack(anchor="w", padx=8, pady=4)
-            return
-
-        for origen, rep in alertas_visibles:
-            riesgo = rep.get("Riesgo", "Medio")
-            if riesgo == "Alto":
-                bg_box, fg_box, tag = "#5A1818", "#FFCDD2", "[ALERTA ALTA]"
-            elif riesgo == "Bajo":
-                bg_box, fg_box, tag = "#1E3A5F", "#BAE6FD", "[ALERTA BAJA]"
-            else:
-                bg_box, fg_box, tag = "#5A4A18", "#FFF9C4", "[ALERTA MEDIA]"
-
-            fuente_txt = "Pase de lista" if origen == "pase_lista" else "Reporte"
-            box = tk.Frame(scroll_alertas, bg=bg_box, padx=10, pady=5)
-            box.pack(fill="x", pady=2, padx=4)
-
-            txt = (
-                f"{tag} ({fuente_txt}) | Alumno: {rep['Alumno']} ({rep['Grado']}) — Incidencia: {rep['Tipo']}\n"
-                f"Docente: {rep['Docente']} | Fecha: {rep['Fecha']} | Detalle: {rep['Descripción'] or 'Sin descripción'}"
-            )
-            tk.Label(
-                box, text=txt, bg=bg_box, fg=fg_box,
-                font=("Segoe UI", 9), justify="left"
-            ).pack(anchor="w")
-
-    def refrescar_desglose_y_grafica(event=None):
-        seleccion = grupo_sel_var.get()
-        grupos_a_mostrar = GRADOS if seleccion == "Todos los grupos" else [seleccion]
-
-        datos = []
-        total_inc = 0
-        total_fal = 0
-        total_ret = 0
-
-        for g in grupos_a_mostrar:
-            _, faltas, retardos, incidencias = resumen_grado(g)
-            datos.append((g, incidencias, faltas, retardos))
-            total_inc += incidencias
-            total_fal += faltas
-            total_ret += retardos
-
-        for w in zona_desglose.winfo_children():
-            w.destroy()
-
-        alcance = "Todos los grupos" if seleccion == "Todos los grupos" else f"Grupo {seleccion}"
-        tarjeta(zona_desglose, "INCIDENCIAS", total_inc, alcance)
-        tarjeta(zona_desglose, "FALTAS", total_fal, alcance)
-        tarjeta(zona_desglose, "RETARDOS", total_ret, alcance)
-
-        refrescar_alertas(seleccion)
-
-        lienzo_grafica.delete("all")
-        ancho = lienzo_grafica.winfo_width()
-        alto = lienzo_grafica.winfo_height()
-        if ancho < 100 or alto < 80:
-            return
-
-        max_val = max(
-            [max(inc, fal, ret) for _, inc, fal, ret in datos] + [5]
+        grupos = (
+            GRADOS
+            if seleccion.get() == "Todos los grupos"
+            else [seleccion.get()]
         )
 
-        margen_izq = 60
-        margen_der = 35
-        margen_sup = 42
-        margen_inf = 45
-
-        area_ancho = max(120, ancho - margen_izq - margen_der)
-        area_alto = max(60, alto - margen_sup - margen_inf)
-        base_y = margen_sup + area_alto
-
-        sub_titulo = (
-            "Comparativa por grupo (1° A - 6° A)"
-            if seleccion == "Todos los grupos"
-            else f"Desglose del grupo {seleccion}"
-        )
-        lienzo_grafica.create_text(
-            ancho / 2, 18,
-            text=f"Incidencias, Faltas y Retardos — {sub_titulo}",
-            fill=TEXTO_BLANCO, font=("Segoe UI", 11, "bold")
-        )
-
-        divisiones = 4
-        for d in range(divisiones + 1):
-            frac = d / divisiones
-            y = base_y - (frac * area_alto)
-            valor_etiqueta = int(round(frac * max_val))
-            lienzo_grafica.create_line(
-                margen_izq, y, ancho - margen_der, y,
-                fill="#242424", dash=(3, 3)
+        datos = [
+            (
+                g,
+                resumen_grado(g)[3],
+                resumen_grado(g)[1],
+                resumen_grado(g)[2]
             )
-            lienzo_grafica.create_text(
-                margen_izq - 10, y,
-                text=str(valor_etiqueta),
-                fill=TEXTO_GRIS, font=("Segoe UI", 8), anchor="e"
-            )
+            for g in grupos
+        ]
 
-        lienzo_grafica.create_line(
-            margen_izq, base_y, ancho - margen_der, base_y,
-            fill="#4B5563", width=2
+        inc = sum(x[1] for x in datos)
+        fal = sum(x[2] for x in datos)
+        ret = sum(x[3] for x in datos)
+
+        tarjeta(zona, "INCIDENCIAS", inc, "Total")
+        tarjeta(zona, "FALTAS", fal, "Total")
+        tarjeta(zona, "RETARDOS", ret, "Total")
+
+        grafica.update_idletasks()
+
+        ancho = max(grafica.winfo_width(), 400)
+        alto = max(grafica.winfo_height(), 250)
+
+        maximo = max([max(d[1:]) for d in datos] + [5])
+        base = alto - 45
+        area = alto - 90
+        margen = 55
+
+        grafica.create_text(
+            ancho / 2,
+            18,
+            text="Incidencias, faltas y retardos por grupo",
+            fill=TEXTO_BLANCO,
+            font=("Segoe UI", 11, "bold")
         )
 
-        n_grupos = len(datos)
-        paso_x = area_ancho / max(1, n_grupos)
-        ancho_barra = min(34, max(12, paso_x * 0.18))
-        separacion = max(4, ancho_barra * 0.2)
+        for n in range(5):
+            y = base - area * n / 4
 
-        for idx, (grado_lbl, inc_val, fal_val, ret_val) in enumerate(datos):
-            centro_x = margen_izq + (idx + 0.5) * paso_x
-
-            alt_inc = (inc_val / max_val) * area_alto
-            x1_inc = centro_x - ancho_barra * 1.5 - separacion
-            y1_inc = base_y - alt_inc
-            x2_inc = x1_inc + ancho_barra
-            lienzo_grafica.create_rectangle(x1_inc, y1_inc, x2_inc, base_y, fill="#E57373", outline="")
-            lienzo_grafica.create_text((x1_inc + x2_inc) / 2, y1_inc - 9, text=str(inc_val), fill="#FCA5A5", font=("Segoe UI", 8, "bold"))
-
-            alt_fal = (fal_val / max_val) * area_alto
-            x1_fal = centro_x - ancho_barra * 0.5
-            y1_fal = base_y - alt_fal
-            x2_fal = x1_fal + ancho_barra
-            lienzo_grafica.create_rectangle(x1_fal, y1_fal, x2_fal, base_y, fill="#FBBF24", outline="")
-            lienzo_grafica.create_text((x1_fal + x2_fal) / 2, y1_fal - 9, text=str(fal_val), fill="#FDE68A", font=("Segoe UI", 8, "bold"))
-
-            alt_ret = (ret_val / max_val) * area_alto
-            x1_ret = centro_x + ancho_barra * 0.5 + separacion
-            y1_ret = base_y - alt_ret
-            x2_ret = x1_ret + ancho_barra
-            lienzo_grafica.create_rectangle(x1_ret, y1_ret, x2_ret, base_y, fill="#38BDF8", outline="")
-            lienzo_grafica.create_text((x1_ret + x2_ret) / 2, y1_ret - 9, text=str(ret_val), fill="#BAE6FD", font=("Segoe UI", 8, "bold"))
-
-            lienzo_grafica.create_text(
-                centro_x, base_y + 16,
-                text=grado_lbl,
-                fill=TEXTO_BLANCO, font=("Segoe UI", 9, "bold")
+            grafica.create_line(
+                margen,
+                y,
+                ancho - 20,
+                y,
+                fill="#333333",
+                dash=(3, 3)
             )
 
-    def vigilar_cambios_tiempo_real():
-        if not lienzo_grafica.winfo_exists():
-            return
-        if len(REPORTES) != _ultimo_conteo_reportes[0]:
-            _ultimo_conteo_reportes[0] = len(REPORTES)
-            refrescar_desglose_y_grafica()
-        ventana.after(500, vigilar_cambios_tiempo_real)
+            grafica.create_text(
+                margen - 12,
+                y,
+                text=str(round(maximo * n / 4)),
+                fill=TEXTO_GRIS,
+                anchor="e"
+            )
 
-    combo_grupo.bind("<<ComboboxSelected>>", refrescar_desglose_y_grafica)
-    lienzo_grafica.bind("<Configure>", refrescar_desglose_y_grafica)
-    ventana.after(50, refrescar_desglose_y_grafica)
-    ventana.after(500, vigilar_cambios_tiempo_real)
+        paso = (ancho - margen - 25) / max(1, len(datos))
+        bw = min(24, paso / 5)
 
+        for i, (g, a, b, c) in enumerate(datos):
+            centro = margen + paso * (i + .5)
 
-# --- GESTIÓN EXCLUSIVA DEL DIRECTOR (DOCENTES Y ALUMNOS) ---
+            for j, (valor, color) in enumerate([
+                (a, "#E57373"),
+                (b, "#FBBF24"),
+                (c, "#38BDF8")
+            ]):
+                x1 = centro + (j - 1) * (bw + 3) - bw / 2
+                y1 = base - valor / maximo * area
+
+                grafica.create_rectangle(
+                    x1,
+                    y1,
+                    x1 + bw,
+                    base,
+                    fill=color,
+                    outline=""
+                )
+
+                grafica.create_text(
+                    x1 + bw / 2,
+                    y1 - 8,
+                    text=str(valor),
+                    fill=TEXTO_BLANCO,
+                    font=("Segoe UI", 8)
+                )
+
+            grafica.create_text(
+                centro,
+                base + 17,
+                text=g,
+                fill=TEXTO_BLANCO
+            )
+
+    combo.bind("<<ComboboxSelected>>", refrescar)
+    grafica.bind("<Configure>", refrescar)
+    ventana.after(100, refrescar)
+
+# ---------------------- GESTIÓN DE DOCENTES Y ALUMNOS ----------------------
+
 def mostrar_gestion_directivo():
     if usuario_activo["rol"] != "Director":
-        messagebox.showwarning("Acceso restringido", "Solo el director puede gestionar docentes y alumnos.")
-        mostrar_menu_docente()
+        messagebox.showwarning(
+            "Acceso restringido",
+            "Solo Dirección puede gestionar docentes y alumnos."
+        )
         return
 
     limpiar_contenido()
+
     titulo(
-        "Gestión de Personal y Alumnos (Dirección)",
-        "Únicamente el director puede agregar o eliminar docentes y alumnos."
+        "Gestión de Personal y Alumnos",
+        "Agrega o elimina docentes y alumnos."
     )
 
     notebook = ttk.Notebook(contenido)
-    notebook.pack(fill="both", expand=True, padx=25, pady=10)
+    notebook.pack(fill="both", expand=True, padx=20, pady=10)
 
-    tab_docentes = tk.Frame(notebook, bg=NEGRO_FONDO)
-    notebook.add(tab_docentes, text="  Docentes y Credenciales  ")
+    tab_doc = tk.Frame(notebook, bg=NEGRO_FONDO)
+    tab_alu = tk.Frame(notebook, bg=NEGRO_FONDO)
 
-    tab_alumnos = tk.Frame(notebook, bg=NEGRO_FONDO)
-    notebook.add(tab_alumnos, text="  Alumnos  ")
+    notebook.add(tab_doc, text="Docentes y credenciales")
+    notebook.add(tab_alu, text="Alumnos")
 
-    # --- SECCIÓN 1: DOCENTES ---
-    f_izq_doc = tk.Frame(
-        tab_docentes, bg=NEGRO_PANEL, highlightbackground=BORDE_COLOR,
-        highlightthickness=1, padx=15, pady=15
-    )
-    f_izq_doc.pack(side="left", fill="y", padx=10, pady=10)
+    # DOCENTES
+    izq = tk.Frame(tab_doc, bg=NEGRO_PANEL, padx=15, pady=15)
+    izq.pack(side="left", fill="y", padx=8, pady=8)
 
     tk.Label(
-        f_izq_doc, text="Añadir / Editar Docente",
-        bg=NEGRO_PANEL, fg=TEXTO_BLANCO, font=("Segoe UI", 12, "bold")
-    ).pack(anchor="w", pady=(0, 10))
+        izq,
+        text="Añadir / Editar docente",
+        bg=NEGRO_PANEL,
+        fg=TEXTO_BLANCO,
+        font=("Segoe UI", 12, "bold")
+    ).pack(anchor="w", pady=5)
 
-    tk.Label(f_izq_doc, text="Usuario ID (ej. docente7):", bg=NEGRO_PANEL, fg=TEXTO_GRIS).pack(anchor="w")
-    txt_id_doc = tk.Entry(
-        f_izq_doc, font=("Segoe UI", 10), bg=NEGRO_FONDO,
-        fg=TEXTO_BLANCO, insertbackground=TEXTO_BLANCO, relief="flat", width=25
+    tk.Label(
+        izq,
+        text="Usuario ID:",
+        bg=NEGRO_PANEL,
+        fg=TEXTO_GRIS
+    ).pack(anchor="w")
+
+    id_doc = tk.Entry(
+        izq,
+        bg=NEGRO_FONDO,
+        fg=TEXTO_BLANCO,
+        insertbackground=TEXTO_BLANCO
     )
-    txt_id_doc.pack(anchor="w", pady=4, ipady=3)
+    id_doc.pack(fill="x", pady=4)
 
-    tk.Label(f_izq_doc, text="Contraseña:", bg=NEGRO_PANEL, fg=TEXTO_GRIS).pack(anchor="w")
-    txt_pwd_doc = tk.Entry(
-        f_izq_doc, font=("Segoe UI", 10), show="*", bg=NEGRO_FONDO,
-        fg=TEXTO_BLANCO, insertbackground=TEXTO_BLANCO, relief="flat", width=25
+    tk.Label(
+        izq,
+        text="Contraseña:",
+        bg=NEGRO_PANEL,
+        fg=TEXTO_GRIS
+    ).pack(anchor="w")
+
+    pwd_doc = tk.Entry(
+        izq,
+        show="*",
+        bg=NEGRO_FONDO,
+        fg=TEXTO_BLANCO,
+        insertbackground=TEXTO_BLANCO
     )
-    txt_pwd_doc.pack(anchor="w", pady=4, ipady=3)
+    pwd_doc.pack(fill="x", pady=4)
 
-    tk.Label(f_izq_doc, text="Grupo asignado:", bg=NEGRO_PANEL, fg=TEXTO_GRIS).pack(anchor="w")
-    cmb_grupo_doc = ttk.Combobox(f_izq_doc, values=GRADOS, state="readonly", width=23)
-    cmb_grupo_doc.pack(anchor="w", pady=4)
-    if GRADOS:
-        cmb_grupo_doc.set(GRADOS[0])
+    tk.Label(
+        izq,
+        text="Grupo asignado:",
+        bg=NEGRO_PANEL,
+        fg=TEXTO_GRIS
+    ).pack(anchor="w")
+
+    grupo_doc = ttk.Combobox(
+        izq,
+        values=GRADOS,
+        state="readonly"
+    )
+    grupo_doc.set(GRADOS[0])
+    grupo_doc.pack(fill="x", pady=4)
+
+    der = tk.Frame(tab_doc, bg=NEGRO_PANEL, padx=12, pady=12)
+    der.pack(side="right", fill="both", expand=True, padx=8, pady=8)
+
+    tk.Label(
+        der,
+        text="Docentes registrados",
+        bg=NEGRO_PANEL,
+        fg=TEXTO_BLANCO,
+        font=("Segoe UI", 12, "bold")
+    ).pack(anchor="w")
+
+    tree_doc = ttk.Treeview(
+        der,
+        columns=("Usuario", "Grupo"),
+        show="headings"
+    )
+
+    tree_doc.heading("Usuario", text="Usuario")
+    tree_doc.heading("Grupo", text="Grupo asignado")
+    tree_doc.pack(fill="both", expand=True, pady=8)
+
+    def actualizar_docentes():
+        tree_doc.delete(*tree_doc.get_children())
+
+        for u, d in CREDENCIALES.items():
+            if u != "director":
+                tree_doc.insert(
+                    "",
+                    "end",
+                    values=(u, d["grupo"])
+                )
 
     def guardar_docente():
-        uid = txt_id_doc.get().strip()
-        pwd = txt_pwd_doc.get().strip()
-        grp = cmb_grupo_doc.get()
-        if not uid or not pwd:
-            messagebox.showwarning("Campos vacíos", "Introduce el usuario y contraseña.")
+        u = id_doc.get().strip()
+        p = pwd_doc.get().strip()
+        g = grupo_doc.get()
+
+        if not u or not p:
+            messagebox.showwarning(
+                "Datos incompletos",
+                "Escribe usuario y contraseña."
+            )
             return
-        CREDENCIALES[uid] = {"password": pwd, "grupo": grp}
-        messagebox.showinfo("Éxito", f"Docente '{uid}' guardado correctamente.")
-        actualizar_lista_docentes()
-        txt_id_doc.delete(0, "end")
-        txt_pwd_doc.delete(0, "end")
 
-    boton(f_izq_doc, "GUARDAR / CREAR DOCENTE", guardar_docente, True).pack(anchor="w", pady=(15, 0))
+        if u == "director":
+            messagebox.showwarning(
+                "Usuario reservado",
+                "Ese usuario está reservado para Dirección."
+            )
+            return
 
-    f_der_doc = tk.Frame(
-        tab_docentes, bg=NEGRO_PANEL, highlightbackground=BORDE_COLOR,
-        highlightthickness=1, padx=15, pady=15
-    )
-    f_der_doc.pack(side="right", fill="both", expand=True, padx=10, pady=10)
+        CREDENCIALES[u] = {"password": p, "grupo": g}
+        # Actualizar en MySQL
+        try:
+            carga_masiva_docentes([(u, p, g)])
+        except Exception as e:
+            print("Error MySQL docente:", e)
 
-    tk.Label(
-        f_der_doc, text="Docentes Registrados",
-        bg=NEGRO_PANEL, fg=TEXTO_BLANCO, font=("Segoe UI", 12, "bold")
-    ).pack(anchor="w", pady=(0, 10))
+        actualizar_docentes()
+        id_doc.delete(0, "end")
+        pwd_doc.delete(0, "end")
 
-    tree_docentes_frame = tk.Frame(f_der_doc, bg=NEGRO_PANEL)
-    tree_docentes_frame.pack(fill="both", expand=True)
-
-    columns_doc = ("Usuario", "Grupo")
-    tree_doc = ttk.Treeview(tree_docentes_frame, columns=columns_doc, show="headings", height=10)
-    tree_doc.heading("Usuario", text="Usuario")
-    tree_doc.heading("Grupo", text="Grupo Asignado")
-    tree_doc.column("Usuario", width=150)
-    tree_doc.column("Grupo", width=150)
-
-    scrollbar_doc = ttk.Scrollbar(tree_docentes_frame, orient="vertical", command=tree_doc.yview)
-    tree_doc.configure(yscrollcommand=scrollbar_doc.set)
-    tree_doc.pack(side="left", fill="both", expand=True)
-    scrollbar_doc.pack(side="right", fill="y")
-
-    def actualizar_lista_docentes():
-        for item in tree_doc.get_children():
-            tree_doc.delete(item)
-        for u, data in CREDENCIALES.items():
-            if u == "director":
-                continue
-            tree_doc.insert("", "end", values=(u, data["grupo"]))
+        messagebox.showinfo(
+            "Guardado",
+            f"Docente {u} registrado correctamente."
+        )
 
     def eliminar_docente():
-        seleccion = tree_doc.selection()
-        if not seleccion:
-            messagebox.showwarning("Seleccionar", "Selecciona un docente de la lista para eliminar.")
+        sel = tree_doc.selection()
+
+        if not sel:
+            messagebox.showwarning(
+                "Seleccionar",
+                "Selecciona un docente."
+            )
             return
-        item_vals = tree_doc.item(seleccion[0], "values")
-        user_to_del = item_vals[0]
-        if user_to_del in CREDENCIALES:
-            del CREDENCIALES[user_to_del]
-            messagebox.showinfo("Eliminado", f"Docente {user_to_del} eliminado.")
-            actualizar_lista_docentes()
 
-    boton(f_der_doc, "ELIMINAR DOCENTE SELECCIONADO", eliminar_docente).pack(anchor="w", pady=10)
-    actualizar_lista_docentes()
+        u = tree_doc.item(sel[0], "values")[0]
 
-    # --- SECCIÓN 2: ALUMNOS ---
-    f_izq_al = tk.Frame(
-        tab_alumnos, bg=NEGRO_PANEL, highlightbackground=BORDE_COLOR,
-        highlightthickness=1, padx=15, pady=15
-    )
-    f_izq_al.pack(side="left", fill="y", padx=10, pady=10)
+        if messagebox.askyesno(
+            "Confirmar",
+            f"¿Eliminar al docente {u}?"
+        ):
+            CREDENCIALES.pop(u, None)
+            actualizar_docentes()
+
+    boton(
+        izq,
+        "GUARDAR / CREAR DOCENTE",
+        guardar_docente,
+        True
+    ).pack(pady=10)
+
+    boton(
+        der,
+        "ELIMINAR DOCENTE SELECCIONADO",
+        eliminar_docente
+    ).pack(anchor="w")
+
+    actualizar_docentes()
+
+    # ALUMNOS
+    izq_a = tk.Frame(tab_alu, bg=NEGRO_PANEL, padx=15, pady=15)
+    izq_a.pack(side="left", fill="y", padx=8, pady=8)
 
     tk.Label(
-        f_izq_al, text="Añadir Alumno",
-        bg=NEGRO_PANEL, fg=TEXTO_BLANCO, font=("Segoe UI", 12, "bold")
-    ).pack(anchor="w", pady=(0, 10))
+        izq_a,
+        text="Añadir alumno",
+        bg=NEGRO_PANEL,
+        fg=TEXTO_BLANCO,
+        font=("Segoe UI", 12, "bold")
+    ).pack(anchor="w", pady=5)
 
-    tk.Label(f_izq_al, text="Nombre Completo:", bg=NEGRO_PANEL, fg=TEXTO_GRIS).pack(anchor="w")
-    txt_nombre_al = tk.Entry(
-        f_izq_al, font=("Segoe UI", 10), bg=NEGRO_FONDO,
-        fg=TEXTO_BLANCO, insertbackground=TEXTO_BLANCO, relief="flat", width=25
+    tk.Label(
+        izq_a,
+        text="Nombre completo:",
+        bg=NEGRO_PANEL,
+        fg=TEXTO_GRIS
+    ).pack(anchor="w")
+
+    nombre_a = tk.Entry(
+        izq_a,
+        bg=NEGRO_FONDO,
+        fg=TEXTO_BLANCO,
+        insertbackground=TEXTO_BLANCO
     )
-    txt_nombre_al.pack(anchor="w", pady=4, ipady=3)
+    nombre_a.pack(fill="x", pady=4)
 
-    tk.Label(f_izq_al, text="Grado y Grupo:", bg=NEGRO_PANEL, fg=TEXTO_GRIS).pack(anchor="w")
-    cmb_grupo_al = ttk.Combobox(f_izq_al, values=GRADOS, state="readonly", width=23)
-    cmb_grupo_al.pack(anchor="w", pady=4)
-    if GRADOS:
-        cmb_grupo_al.set(GRADOS[0])
+    tk.Label(
+        izq_a,
+        text="Grado y grupo:",
+        bg=NEGRO_PANEL,
+        fg=TEXTO_GRIS
+    ).pack(anchor="w")
+
+    grupo_a = ttk.Combobox(
+        izq_a,
+        values=GRADOS,
+        state="readonly"
+    )
+    grupo_a.set(GRADOS[0])
+    grupo_a.pack(fill="x", pady=4)
+
+    der_a = tk.Frame(tab_alu, bg=NEGRO_PANEL, padx=12, pady=12)
+    der_a.pack(side="right", fill="both", expand=True, padx=8, pady=8)
+
+    tk.Label(
+        der_a,
+        text="Alumnos registrados",
+        bg=NEGRO_PANEL,
+        fg=TEXTO_BLANCO,
+        font=("Segoe UI", 12, "bold")
+    ).pack(anchor="w")
+
+    tree_a = ttk.Treeview(
+        der_a,
+        columns=("Nombre",),
+        show="headings"
+    )
+
+    tree_a.heading("Nombre", text="Nombre del alumno")
+    tree_a.pack(fill="both", expand=True, pady=8)
+
+    def actualizar_alumnos():
+        tree_a.delete(*tree_a.get_children())
+
+        for a in ALUMNOS:
+            tree_a.insert("", "end", values=(a,))
 
     def guardar_alumno():
-        nombre = txt_nombre_al.get().strip()
-        grupo_sel = cmb_grupo_al.get()
-        if not nombre:
-            messagebox.showwarning("Nombre vacío", "Introduce el nombre completo del alumno.")
+        n = nombre_a.get().strip()
+
+        if not n:
+            messagebox.showwarning(
+                "Nombre vacío",
+                "Escribe el nombre completo."
+            )
             return
-        if nombre not in ALUMNOS:
-            ALUMNOS.append(nombre)
 
-        for g in GRADOS:
-            ESTADOS[g][nombre] = "Asistio"
-            INCIDENCIAS[g][nombre] = None
+        if n not in ALUMNOS:
+            ALUMNOS.append(n)
 
-        messagebox.showinfo("Éxito", f"Alumno '{nombre}' registrado en el sistema ({grupo_sel}).")
-        actualizar_lista_alumnos()
-        txt_nombre_al.delete(0, "end")
+            for g in GRADOS:
+                ESTADOS[g][n] = "Asistio"
+                INCIDENCIAS[g][n] = None
 
-    boton(f_izq_al, "REGISTRAR ALUMNO", guardar_alumno, True).pack(anchor="w", pady=(15, 0))
+        # Guardar / actualizar en MySQL
+        try:
+            carga_masiva_alumnos([(n, grupo_a.get())])
+        except Exception as e:
+            print("Error MySQL alumno:", e)
 
-    f_der_al = tk.Frame(
-        tab_alumnos, bg=NEGRO_PANEL, highlightbackground=BORDE_COLOR,
-        highlightthickness=1, padx=15, pady=15
-    )
-    f_der_al.pack(side="right", fill="both", expand=True, padx=10, pady=10)
+        actualizar_alumnos()
+        nombre_a.delete(0, "end")
 
-    tk.Label(
-        f_der_al, text="Alumnos Registrados en el Sistema",
-        bg=NEGRO_PANEL, fg=TEXTO_BLANCO, font=("Segoe UI", 12, "bold")
-    ).pack(anchor="w", pady=(0, 10))
-
-    tree_alumnos_frame = tk.Frame(f_der_al, bg=NEGRO_PANEL)
-    tree_alumnos_frame.pack(fill="both", expand=True)
-
-    columns_al = ("Nombre",)
-    tree_al = ttk.Treeview(tree_alumnos_frame, columns=columns_al, show="headings", height=10)
-    tree_al.heading("Nombre", text="Nombre del Alumno")
-    tree_al.column("Nombre", width=350)
-
-    scrollbar_al = ttk.Scrollbar(tree_alumnos_frame, orient="vertical", command=tree_al.yview)
-    tree_al.configure(yscrollcommand=scrollbar_al.set)
-    tree_al.pack(side="left", fill="both", expand=True)
-    scrollbar_al.pack(side="right", fill="y")
-
-    def actualizar_lista_alumnos():
-        for item in tree_al.get_children():
-            tree_al.delete(item)
-        for alumno in ALUMNOS:
-            tree_al.insert("", "end", values=(alumno,))
+        messagebox.showinfo(
+            "Guardado",
+            f"Alumno registrado en {grupo_a.get()}."
+        )
 
     def eliminar_alumno():
-        seleccion = tree_al.selection()
-        if not seleccion:
-            messagebox.showwarning("Seleccionar", "Selecciona un alumno de la lista para eliminar.")
+        sel = tree_a.selection()
+
+        if not sel:
+            messagebox.showwarning(
+                "Seleccionar",
+                "Selecciona un alumno."
+            )
             return
-        item_vals = tree_al.item(seleccion[0], "values")
-        alumno_to_del = item_vals[0]
-        if alumno_to_del in ALUMNOS:
-            ALUMNOS.remove(alumno_to_del)
+
+        n = tree_a.item(sel[0], "values")[0]
+
+        if messagebox.askyesno("Confirmar", f"¿Eliminar a {n}?"):
+            ALUMNOS.remove(n)
+
             for g in GRADOS:
-                if alumno_to_del in ESTADOS[g]:
-                    del ESTADOS[g][alumno_to_del]
-                if alumno_to_del in INCIDENCIAS[g]:
-                    del INCIDENCIAS[g][alumno_to_del]
-            messagebox.showinfo("Eliminado", f"Alumno {alumno_to_del} eliminado del sistema.")
-            actualizar_lista_alumnos()
+                ESTADOS[g].pop(n, None)
+                INCIDENCIAS[g].pop(n, None)
 
-    boton(f_der_al, "ELIMINAR ALUMNO SELECCIONADO", eliminar_alumno).pack(anchor="w", pady=10)
-    actualizar_lista_alumnos()
+            actualizar_alumnos()
 
-    acciones_gestion = tk.Frame(contenido, bg=NEGRO_FONDO)
-    acciones_gestion.pack(anchor="e", padx=25, pady=10)
+    boton(
+        izq_a,
+        "REGISTRAR ALUMNO",
+        guardar_alumno,
+        True
+    ).pack(pady=10)
 
-    boton(acciones_gestion, "VOLVER AL RESUMEN", mostrar_directivo, True).pack(side="left")
+    # BOTON CARGA MASIVA
+    boton(
+        izq_a,
+        "CARGA MASIVA CSV / EXCEL",
+        importar_csv_masivo,
+        True
+    ).pack(pady=5)
 
+    tk.Label(
+        izq_a,
+        text="CSV debe tener columnas:\nnombre,grupo\nEjemplo:\nJuan Perez,1° A",
+        bg=NEGRO_PANEL,
+        fg=TEXTO_GRIS,
+        font=("Segoe UI", 8)
+    ).pack(anchor="w", pady=5)
 
-# --- RESUMEN GENERAL ---
-def mostrar_directivo():
+    boton(
+        der_a,
+        "ELIMINAR ALUMNO SELECCIONADO",
+        eliminar_alumno
+    ).pack(anchor="w")
+
+    actualizar_alumnos()
+
+    boton(
+        contenido,
+        "VOLVER AL RESUMEN",
+        mostrar_directivo,
+        True
+    ).pack(anchor="e", padx=25, pady=8)
+
+# ---------------------- RESUMEN GENERAL ----------------------
+
+def mostrar_resumen_docente():
     limpiar_contenido()
+
     titulo(
-        "Resumen general de la escuela",
-        "Consulta el estado de asistencia y alertas de incidencias de la institución."
+        "Resumen general",
+        "Consulta el estado de asistencia de los grupos."
     )
 
-    contenedor_kpis = tk.Frame(contenido, bg=NEGRO_FONDO)
-    contenedor_kpis.pack(fill="x", padx=15, pady=5)
+    for g in GRADOS:
+        p, f, r, i = resumen_grado(g)
 
-    for grado in GRADOS:
-        p, f, r, i = resumen_grado(grado)
-
-        card_grado = tk.Frame(
-            contenedor_kpis, bg=NEGRO_PANEL,
-            highlightbackground=BORDE_COLOR,
-            highlightthickness=1,
-            padx=10, pady=8
+        caja = tk.Frame(
+            contenido,
+            bg=NEGRO_PANEL,
+            padx=12,
+            pady=8
         )
-        card_grado.pack(side="left", expand=True, fill="both", padx=4)
+        caja.pack(fill="x", padx=25, pady=3)
 
         tk.Label(
-            card_grado, text=f"GRUPO {grado}", bg=NEGRO_PANEL, fg=VINO_PRIMARIO,
+            caja,
+            text=f"GRUPO {g}   |   Presentes: {p}   |   Faltas: {f}   |   "
+                 f"Retardos: {r}   |   Incidencias: {i}",
+            bg=NEGRO_PANEL,
+            fg=TEXTO_BLANCO,
+            font=("Segoe UI", 10)
+        ).pack(anchor="w")
+
+    boton(
+        contenido,
+        "ANTERIOR",
+        mostrar_menu_docente,
+        True
+    ).pack(anchor="e", padx=25, pady=10)
+
+def mostrar_directivo():
+    limpiar_contenido()
+
+    titulo(
+        "Resumen general de la escuela",
+        "Consulta el estado de asistencia y las alertas de la institución."
+    )
+
+    zona = tk.Frame(contenido, bg=NEGRO_FONDO)
+    zona.pack(fill="x", padx=12, pady=5)
+
+    for g in GRADOS:
+        p, f, r, i = resumen_grado(g)
+
+        caja = tk.Frame(
+            zona,
+            bg=NEGRO_PANEL,
+            highlightbackground=BORDE_COLOR,
+            highlightthickness=1,
+            padx=8,
+            pady=8
+        )
+        caja.pack(side="left", expand=True, fill="both", padx=3)
+
+        tk.Label(
+            caja,
+            text=f"GRUPO {g}",
+            bg=NEGRO_PANEL,
+            fg=VINO_PRIMARIO,
             font=("Segoe UI", 9, "bold")
         ).pack(anchor="w")
 
         tk.Label(
-            card_grado, text=f"Presentes: {p}", bg=NEGRO_PANEL, fg=TEXTO_BLANCO,
-            font=("Segoe UI", 8)
-        ).pack(anchor="w", pady=1)
-
-        tk.Label(
-            card_grado, text=f"Faltas: {f} | Retardos: {r}", bg=NEGRO_PANEL, fg=TEXTO_GRIS,
+            caja,
+            text=f"Presentes: {p}",
+            bg=NEGRO_PANEL,
+            fg=TEXTO_BLANCO,
             font=("Segoe UI", 8)
         ).pack(anchor="w")
 
         tk.Label(
-            card_grado, text=f"Incidencias: {i}", bg=NEGRO_PANEL, fg=TEXTO_GRIS,
+            caja,
+            text=f"Faltas: {f} | Retardos: {r}",
+            bg=NEGRO_PANEL,
+            fg=TEXTO_GRIS,
             font=("Segoe UI", 8)
         ).pack(anchor="w")
 
-    panel_alertas = tk.Frame(
-        contenido, bg=NEGRO_PANEL,
+        tk.Label(
+            caja,
+            text=f"Incidencias: {i}",
+            bg=NEGRO_PANEL,
+            fg=TEXTO_GRIS,
+            font=("Segoe UI", 8)
+        ).pack(anchor="w")
+
+    panel = tk.Frame(
+        contenido,
+        bg=NEGRO_PANEL,
         highlightbackground=BORDE_COLOR,
-        highlightthickness=1, padx=15, pady=10
+        highlightthickness=1,
+        padx=15,
+        pady=10
     )
-    panel_alertas.pack(fill="both", expand=True, padx=25, pady=6)
+    panel.pack(fill="both", expand=True, padx=25, pady=8)
 
     tk.Label(
-        panel_alertas, text="Centro de Notificaciones y Alertas de Incidencias",
-        bg=NEGRO_PANEL, fg=TEXTO_BLANCO,
+        panel,
+        text="Centro de notificaciones y alertas",
+        bg=NEGRO_PANEL,
+        fg=TEXTO_BLANCO,
         font=("Segoe UI", 11, "bold")
-    ).pack(anchor="w", pady=(0, 5))
+    ).pack(anchor="w", pady=5)
 
-    frame_lista_alertas = tk.Frame(panel_alertas, bg=NEGRO_PANEL)
-    frame_lista_alertas.pack(fill="both", expand=True)
+    lienzo = tk.Canvas(
+        panel,
+        bg=NEGRO_PANEL,
+        highlightthickness=0
+    )
 
-    lienzo_alertas = tk.Canvas(frame_lista_alertas, bg=NEGRO_PANEL, highlightthickness=0, height=140)
-    barra_alertas = ttk.Scrollbar(frame_lista_alertas, orient="vertical", command=lienzo_alertas.yview)
-    scroll_inner_alertas = tk.Frame(lienzo_alertas, bg=NEGRO_PANEL)
+    scroll = ttk.Scrollbar(
+        panel,
+        orient="vertical",
+        command=lienzo.yview
+    )
 
-    win_alt = lienzo_alertas.create_window((0, 0), window=scroll_inner_alertas, anchor="nw")
-    scroll_inner_alertas.bind("<Configure>", lambda e: lienzo_alertas.configure(scrollregion=lienzo_alertas.bbox("all")))
-    lienzo_alertas.bind("<Configure>", lambda e: lienzo_alertas.itemconfigure(win_alt, width=e.width))
-    lienzo_alertas.configure(yscrollcommand=barra_alertas.set)
+    lista = tk.Frame(lienzo, bg=NEGRO_PANEL)
 
-    lienzo_alertas.pack(side="left", fill="both", expand=True)
-    barra_alertas.pack(side="right", fill="y")
+    win = lienzo.create_window(
+        (0, 0),
+        window=lista,
+        anchor="nw"
+    )
+
+    lista.bind(
+        "<Configure>",
+        lambda e: lienzo.configure(scrollregion=lienzo.bbox("all"))
+    )
+
+    lienzo.bind(
+        "<Configure>",
+        lambda e: lienzo.itemconfigure(win, width=e.width)
+    )
+
+    lienzo.configure(yscrollcommand=scroll.set)
+    lienzo.pack(side="left", fill="both", expand=True)
+    scroll.pack(side="right", fill="y")
 
     if not REPORTES:
         tk.Label(
-            scroll_inner_alertas, text="No hay reportes ni alertas registradas en esta sesión.",
-            bg=NEGRO_PANEL, fg=TEXTO_GRIS, font=("Segoe UI", 9, "italic")
-        ).pack(anchor="w", padx=10, pady=5)
+            lista,
+            text="No hay reportes registrados en esta sesión.",
+            bg=NEGRO_PANEL,
+            fg=TEXTO_GRIS
+        ).pack(anchor="w", padx=8, pady=5)
+
     else:
         for rep in REPORTES:
-            riesgo = rep.get("Riesgo", "Medio")
-            if riesgo == "Alto":
-                color_bg_alerta = "#5A1818"
-                color_txt_alerta = "#FFCDD2"
-                etiqueta_riesgo = "[GRAVE - ALTO RIESGO]"
-            else:
-                color_bg_alerta = "#5A4A18"
-                color_txt_alerta = "#FFF9C4"
-                etiqueta_riesgo = "[LEVE / MODERADO]"
-
-            card_rep = tk.Frame(scroll_inner_alertas, bg=color_bg_alerta, padx=10, pady=6)
-            card_rep.pack(fill="x", pady=3, padx=5)
-
-            info_txt = (
-                f"{etiqueta_riesgo} | Alumno: {rep['Alumno']} ({rep['Grado']}) - Incidencia: {rep['Tipo']}\n"
-                f"Docente: {rep['Docente']} | Fecha: {rep['Fecha']}\n"
-                f"Descripción: {rep['Descripción']}"
+            color = (
+                "#5A1818"
+                if rep["Riesgo"] == "Alto"
+                else "#5A4A18"
             )
-            tk.Label(
-                card_rep, text=info_txt, bg=color_bg_alerta, fg=color_txt_alerta,
-                font=("Segoe UI", 9), justify="left"
-            ).pack(anchor="w")
 
-    panel_inferior = tk.Frame(
-        contenido, bg=NEGRO_PANEL,
-        highlightbackground=BORDE_COLOR,
-        highlightthickness=1, padx=15, pady=8
+            txt = (
+                f"[RIESGO {rep['Riesgo'].upper()}] "
+                f"Alumno: {rep['Alumno']} ({rep['Grado']}) "
+                f"- Incidencia: {rep['Tipo']}\n"
+                f"Docente: {rep['Docente']} | Fecha: {rep['Fecha']}\n"
+                f"Descripción: {rep['Descripción'] or 'Sin descripción'}"
+            )
+
+            tk.Label(
+                lista,
+                text=txt,
+                bg=color,
+                fg=TEXTO_BLANCO,
+                justify="left",
+                anchor="w",
+                padx=8,
+                pady=6
+            ).pack(fill="x", padx=4, pady=3)
+
+    inferior = tk.Frame(
+        contenido,
+        bg=NEGRO_PANEL,
+        padx=10,
+        pady=8
     )
-    panel_inferior.pack(fill="x", padx=25, pady=(0, 10))
+    inferior.pack(fill="x", padx=25, pady=(0, 10))
 
     tk.Label(
-        panel_inferior,
-        text=(
-            f"Alumnos: {len(ALUMNOS)}  |  Justificantes: {len(JUSTIFICANTES)}  |  "
-            f"Cartas compromiso: {len(CARTAS_COMPROMISO)}  |  Reportes: {len(REPORTES)}"
-        ),
-        bg=NEGRO_PANEL, fg=TEXTO_GRIS,
+        inferior,
+        text=f"Alumnos: {len(ALUMNOS)} | "
+             f"Justificantes: {len(JUSTIFICANTES)} | "
+             f"Cartas compromiso: {len(CARTAS_COMPROMISO)} | "
+             f"Reportes: {len(REPORTES)}",
+        bg=NEGRO_PANEL,
+        fg=TEXTO_GRIS,
         font=("Segoe UI", 9)
-    ).pack(side="left", padx=5)
+    ).pack(side="left")
 
-    botones = tk.Frame(panel_inferior, bg=NEGRO_PANEL)
-    botones.pack(side="right")
-
-    boton(
-        botones, "ANTERIOR", destino_anterior_resumen()
-    ).pack(side="left", padx=5)
+    acciones = tk.Frame(inferior, bg=NEGRO_PANEL)
+    acciones.pack(side="right")
 
     if usuario_activo["rol"] == "Director":
         boton(
-            botones, "JUSTIFICANTES", mostrar_justificante
-        ).pack(side="left", padx=5)
-#HAMLET SOLANO HERNANDEZ
-        boton(
-            botones, "CARTAS COMPROMISO", mostrar_carta_compromiso
-        ).pack(side="left", padx=5)
+            acciones,
+            "JUSTIFICANTES",
+            mostrar_justificante
+        ).pack(side="left", padx=2)
 
         boton(
-            botones, "DASHBOARD", mostrar_dashboard_director, True
-        ).pack(side="left", padx=5)
+            acciones,
+            "CARTAS COMPROMISO",
+            mostrar_carta_compromiso
+        ).pack(side="left", padx=2)
 
         boton(
-            botones, "GESTIÓN DE PERSONAL Y ALUMNOS", mostrar_gestion_directivo, True
-        ).pack(side="left", padx=5)
+            acciones,
+            "DASHBOARD",
+            mostrar_dashboard_director,
+            True
+        ).pack(side="left", padx=2)
+
+        boton(
+            acciones,
+            "GESTIÓN DE PERSONAL Y ALUMNOS",
+            mostrar_gestion_directivo,
+            True
+        ).pack(side="left", padx=2)
+
+    else:
+        boton(
+            acciones,
+            "ANTERIOR",
+            mostrar_menu_docente
+        ).pack(side="left", padx=2)
 
     boton(
-        botones, "ACTUALIZAR", mostrar_directivo
-    ).pack(side="left", padx=5)
+        acciones,
+        "ACTUALIZAR",
+        mostrar_directivo
+    ).pack(side="left", padx=2)
 
+# ---------------------- INICIO ----------------------
 
 mostrar_login()
 ventana.mainloop()
