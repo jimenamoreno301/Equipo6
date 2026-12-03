@@ -633,7 +633,467 @@ def boton(parent, texto, comando, principal=False):
         text=texto,
         command=comando,
         bg=VINO_PRIMARIO if principal else NEGRO_PANEL,
-# BOTON CARGA MASIVA
+        fg=TEXTO_BLANCO,
+        activebackground=VINO_HOVER if principal else VINO_PRIMARIO,
+        activeforeground=TEXTO_BLANCO,
+        font=("Segoe UI", 9, "bold"),
+        bd=0,
+        padx=12,
+        pady=7,
+        cursor="hand2"
+    )
+
+
+# ---------------------- LOGIN ----------------------
+
+
+def mostrar_login():
+    limpiar_contenido()
+
+    titulo("Iniciar sesión")
+
+    frame = tk.Frame(contenido, bg=NEGRO_PANEL, padx=25, pady=20)
+    frame.pack(pady=50)
+
+    tk.Label(
+        frame,
+        text="Usuario:",
+        bg=NEGRO_PANEL,
+        fg=TEXTO_BLANCO,
+        font=("Segoe UI", 10)
+    ).grid(row=0, column=0, sticky="w", pady=5)
+
+    tk.Label(
+        frame,
+        text="Contraseña:",
+        bg=NEGRO_PANEL,
+        fg=TEXTO_BLANCO,
+        font=("Segoe UI", 10)
+    ).grid(row=1, column=0, sticky="w", pady=5)
+
+    entry_usuario = tk.Entry(
+        frame,
+        bg=NEGRO_FONDO,
+        fg=TEXTO_BLANCO,
+        font=("Segoe UI", 10),
+        bd=0,
+        insertbackground=TEXTO_BLANCO
+    )
+    entry_usuario.grid(row=0, column=1, pady=5)
+
+    entry_password = tk.Entry(
+        frame,
+        bg=NEGRO_FONDO,
+        fg=TEXTO_BLANCO,
+        font=("Segoe UI", 10),
+        bd=0,
+        show="*",
+        insertbackground=TEXTO_BLANCO
+    )
+    entry_password.grid(row=1, column=1, pady=5)
+
+    def intentar_login():
+        usuario = entry_usuario.get().strip()
+        password = entry_password.get().strip()
+
+        if not usuario or not password:
+            messagebox.showwarning("Campos vacíos", "Ingrese usuario y contraseña.")
+            return
+
+        con = conectar()
+        cur = con.cursor()
+        cur.execute(
+            "SELECT rol, grado_id FROM usuarios WHERE usuario = %s AND password = %s",
+            (usuario, password)
+        )
+        row = cur.fetchone()
+        cur.close()
+        con.close()
+
+        if row:
+            rol, grado_id = row
+            grupo = None
+            if grado_id:
+                grupo = obtener_grado_por_id(grado_id)
+            usuario_activo.update({"user": usuario, "grupo": grupo, "rol": rol})
+            if rol == "Director":
+                mostrar_dashboard_director()
+            else:
+                mostrar_menu_docente()
+        else:
+            messagebox.showerror("Error", "Usuario o contraseña incorrectos.")
+
+    tk.Button(
+        frame,
+        text="Iniciar sesión",
+        command=intentar_login,
+        bg=VINO_PRIMARIO,
+        fg=TEXTO_BLANCO,
+        activebackground=VINO_HOVER,
+        activeforeground=TEXTO_BLANCO,
+        font=("Segoe UI", 10, "bold"),
+        bd=0,
+        padx=12,
+        pady=7,
+        cursor="hand2"
+    ).grid(row=2, columnspan=2, pady=10)
+
+    # Atajo: admin / 2026
+    entry_usuario.insert(0, "admin")
+    entry_password.insert(0, "2026")
+
+    entry_usuario.focus()
+
+
+# ---------------------- MENU DOCENTE ----------------------
+
+
+def mostrar_menu_docente():
+    limpiar_contenido()
+
+    titulo("Menú docente")
+
+    tk.Label(
+        contenido,
+        text="Bienvenido al sistema de gestión escolar.",
+        bg=NEGRO_FONDO,
+        fg=TEXTO_GRIS,
+        font=("Segoe UI", 10)
+    ).pack(anchor="w", padx=25, pady=(0, 15))
+
+    frame = tk.Frame(contenido, bg=NEGRO_PANEL, padx=25, pady=20)
+    frame.pack(fill="x", padx=25)
+
+    boton(
+        frame,
+        "Asistencia",
+        mostrar_asistencia_docente,
+        True
+    ).pack(side="left", fill="x", expand=True, padx=5)
+
+    boton(
+        frame,
+        "Reportes",
+        mostrar_reportes_docente
+    ).pack(side="left", fill="x", expand=True, padx=5)
+
+    boton(
+        frame,
+        "Justificantes",
+        mostrar_justificante_docente
+    ).pack(side="left", fill="x", expand=True, padx=5)
+
+    boton(
+        frame,
+        "Cartas compromiso",
+        mostrar_carta_compromiso_docente
+    ).pack(side="left", fill="x", expand=True, padx=5)
+
+    frame2 = tk.Frame(contenido, bg=NEGRO_PANEL, padx=25, pady=20)
+    frame2.pack(fill="x", padx=25, pady=(10, 0))
+
+    boton(
+        frame2,
+        "Resumen",
+        mostrar_resumen_docente,
+        True
+    ).pack(side="left", fill="x", expand=True, padx=5)
+
+    boton(
+        frame2,
+        "Cerrar sesión",
+        cerrar_sesion
+    ).pack(side="right", padx=5)
+
+    # Datos de prueba (quitar después)
+    usuario_activo.update({
+        "user": "docente1",
+        "grupo": "1° A",
+        "rol": "Docente"
+    })
+    mostrar_asistencia_docente()
+
+
+# ---------------------- DASHBOARD DIRECTOR ----------------------
+
+
+def mostrar_dashboard_director():
+    limpiar_contenido()
+
+    titulo("Dashboard - Director")
+
+    frame = tk.Frame(contenido, bg=NEGRO_PANEL, padx=25, pady=20)
+    frame.pack(fill="x", padx=25, pady=(10, 0))
+
+    boton(
+        frame,
+        "Resumen general",
+        mostrar_directivo,
+        True
+    ).pack(side="left", fill="x", expand=True, padx=5)
+
+    boton(
+        frame,
+        "Gestión de personal y alumnos",
+        mostrar_gestion_directivo
+    ).pack(side="left", fill="x", expand=True, padx=5)
+
+    boton(
+        frame,
+        "Carga masiva CSV / Excel",
+        importar_csv_masivo
+    ).pack(side="left", fill="x", expand=True, padx=5)
+
+    frame2 = tk.Frame(contenido, bg=NEGRO_PANEL, padx=25, pady=20)
+    frame2.pack(fill="x", padx=25, pady=(10, 0))
+
+    boton(
+        frame2,
+        "Justificantes",
+        mostrar_justificante
+    ).pack(side="left", fill="x", expand=True, padx=5)
+
+    boton(
+        frame2,
+        "Cartas compromiso",
+        mostrar_carta_compromiso
+    ).pack(side="left", fill="x", expand=True, padx=5)
+
+    boton(
+        frame2,
+        "Cerrar sesión",
+        cerrar_sesion
+    ).pack(side="right", padx=5)
+
+    # Resumen rápido
+    zona = tk.Frame(contenido, bg=NEGRO_FONDO)
+    zona.pack(fill="x", padx=25, pady=(5, 10))
+
+    for g in GRADOS:
+        p, f, r, i = resumen_grado(g)
+
+        caja = tk.Frame(
+            zona,
+            bg=NEGRO_PANEL,
+            highlightbackground=BORDE_COLOR,
+            highlightthickness=1,
+            padx=8,
+            pady=8
+        )
+        caja.pack(side="left", expand=True, fill="both", padx=3)
+
+        tk.Label(
+            caja,
+            text=f"GRUPO {g}",
+            bg=NEGRO_PANEL,
+            fg=VINO_PRIMARIO,
+            font=("Segoe UI", 9, "bold")
+        ).pack(anchor="w")
+
+        tk.Label(
+            caja,
+            text=f"Presentes: {p}",
+            bg=NEGRO_PANEL,
+            fg=TEXTO_BLANCO,
+            font=("Segoe UI", 8)
+        ).pack(anchor="w")
+
+        tk.Label(
+            caja,
+            text=f"Faltas: {f} | Retardos: {r}",
+            bg=NEGRO_PANEL,
+            fg=TEXTO_GRIS,
+            font=("Segoe UI", 8)
+        ).pack(anchor="w")
+
+        tk.Label(
+            caja,
+            text=f"Incidencias: {i}",
+            bg=NEGRO_PANEL,
+            fg=TEXTO_GRIS,
+            font=("Segoe UI", 8)
+        ).pack(anchor="w")
+
+    # Notificaciones
+    panel = tk.Frame(
+        contenido,
+        bg=NEGRO_PANEL,
+        highlightbackground=BORDE_COLOR,
+        highlightthickness=1,
+        padx=15,
+        pady=10
+    )
+    panel.pack(fill="both", expand=True, padx=25, pady=(0, 10))
+
+    tk.Label(
+        panel,
+        text="Centro de notificaciones y alertas",
+        bg=NEGRO_PANEL,
+        fg=TEXTO_BLANCO,
+        font=("Segoe UI", 11, "bold")
+    ).pack(anchor="w", pady=5)
+
+    lienzo = tk.Canvas(
+        panel,
+        bg=NEGRO_PANEL,
+        highlightthickness=0
+    )
+
+    scroll = ttk.Scrollbar(
+        panel,
+        orient="vertical",
+        command=lienzo.yview
+    )
+
+    lista = tk.Frame(lienzo, bg=NEGRO_PANEL)
+
+    win = lienzo.create_window(
+        (0, 0),
+        window=lista,
+        anchor="nw"
+    )
+
+    lista.bind(
+        "<Configure>",
+        lambda e: lienzo.configure(scrollregion=lienzo.bbox("all"))
+    )
+
+    lienzo.bind(
+        "<Configure>",
+        lambda e: lienzo.itemconfigure(win, width=e.width)
+    )
+
+    lienzo.configure(yscrollcommand=scroll.set)
+    lienzo.pack(side="left", fill="both", expand=True)
+    scroll.pack(side="right", fill="y")
+
+    if not REPORTES:
+        tk.Label(
+            lista,
+            text="No hay reportes registrados en esta sesión.",
+            bg=NEGRO_PANEL,
+            fg=TEXTO_GRIS
+        ).pack(anchor="w", padx=8, pady=5)
+
+    else:
+        for rep in REPORTES:
+            color = (
+                "#5A1818"
+                if rep["Riesgo"] == "Alto"
+                else "#5A4A18"
+            )
+
+            txt = (
+                f"[RIESGO {rep['Riesgo'].upper()}] "
+                f"Alumno: {rep['Alumno']} ({rep['Grado']}) "
+                f"- Incidencia: {rep['Tipo']}\n"
+                f"Docente: {rep['Docente']} | Fecha: {rep['Fecha']}\n"
+                f"Descripción: {rep['Descripción'] or 'Sin descripción'}"
+            )
+
+            tk.Label(
+                lista,
+                text=txt,
+                bg=color,
+                fg=TEXTO_BLANCO,
+                justify="left",
+                anchor="w",
+                padx=8,
+                pady=6
+            ).pack(fill="x", padx=4, pady=3)
+
+    inferior = tk.Frame(
+        contenido,
+        bg=NEGRO_PANEL,
+        padx=10,
+        pady=8
+    )
+    inferior.pack(fill="x", padx=25, pady=(0, 10))
+
+    tk.Label(
+        inferior,
+        text=f"Alumnos: {len(ALUMNOS)} | "
+             f"Justificantes: {len(JUSTIFICANTES)} | "
+             f"Cartas compromiso: {len(CARTAS_COMPROMISO)} | "
+             f"Reportes: {len(REPORTES)}",
+        bg=NEGRO_PANEL,
+        fg=TEXTO_GRIS,
+        font=("Segoe UI", 9)
+    ).pack(side="left")
+
+    acciones = tk.Frame(inferior, bg=NEGRO_PANEL)
+    acciones.pack(side="right")
+
+    if usuario_activo["rol"] == "Director":
+        boton(
+            acciones,
+            "JUSTIFICANTES",
+            mostrar_justificante
+        ).pack(side="left", padx=2)
+
+        boton(
+            acciones,
+            "CARTAS COMPROMISO",
+            mostrar_carta_compromiso
+        ).pack(side="left", padx=2)
+
+        boton(
+            acciones,
+            "DASHBOARD",
+            mostrar_dashboard_director,
+            True
+        ).pack(side="left", padx=2)
+
+        boton(
+            acciones,
+            "GESTIÓN DE PERSONAL Y ALUMNOS",
+            mostrar_gestion_directivo,
+            True
+        ).pack(side="left", padx=2)
+
+    else:
+        boton(
+            acciones,
+            "ANTERIOR",
+            mostrar_menu_docente
+        ).pack(side="left", padx=2)
+
+    boton(
+        acciones,
+        "ACTUALIZAR",
+        mostrar_directivo
+    ).pack(side="left", padx=2)
+
+# ---------------------- GESTIÓN DIRECTIVO ----------------------
+
+
+def mostrar_gestion_directivo():
+    limpiar_contenido()
+
+    titulo("Gestión de personal y alumnos")
+
+    marco = tk.Frame(contenido, bg=NEGRO_PANEL, padx=25, pady=20)
+    marco.pack(fill="both", expand=True, padx=25, pady=(10, 0))
+
+    # Carga masiva
+    izq_a = tk.Frame(marco, bg=NEGRO_PANEL)
+    izq_a.pack(side="left", fill="both", expand=True, padx=5, pady=5)
+
+    der_a = tk.Frame(marco, bg=NEGRO_PANEL)
+    der_a.pack(side="right", fill="both", expand=True, padx=5, pady=5)
+
+    titulo("Gestión de alumnos", izq_a)
+    titulo("Gestión de docentes", der_a)
+
+    tk.Label(
+        izq_a,
+        text="Carga masiva de alumnos desde CSV / Excel:",
+        bg=NEGRO_PANEL,
+        fg=TEXTO_BLANCO,
+        font=("Segoe UI", 10)
+    ).pack(anchor="w", pady=(0, 10))
+
+    # BOTON CARGA MASIVA
     boton(
         izq_a,
         "CARGA MASIVA CSV / EXCEL",
